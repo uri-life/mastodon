@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Sun, 6 Dec 2026 21:00:00 +0900
+Subject: [PATCH] Build libheif with built-in codecs for the media runtime
+
+
+diff --git a/Dockerfile b/Dockerfile
+index 0d80c25..34526e3 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -120,9 +120,10 @@ RUN \
+   libssl3t64 \
+   libyaml-0-2 \
+   # libvips components
++  libaom3 \
+   libcgif0 \
+   libexif12 \
+-  libheif1 \
++  libde265-0 \
+   libhwy1t64 \
+   libimagequant0 \
+   libjpeg62-turbo \
+@@ -173,6 +174,7 @@ RUN \
+   apt-get install -y --no-install-recommends \
+   autoconf \
+   automake \
++  cmake \
+   build-essential \
+   libtool \
+   meson \
+@@ -180,12 +182,13 @@ RUN \
+   pkg-config \
+   xz-utils \
+   # libvips components
++  libaom-dev \
+   libcgif-dev \
+   libexif-dev \
+   libexpat1-dev \
+   libgirepository1.0-dev \
+   libglib2.0-dev \
+-  libheif-dev \
++  libde265-dev \
+   libhwy-dev \
+   libimagequant-dev \
+   libjpeg62-turbo-dev \
+@@ -205,9 +208,26 @@ RUN \
+   libx265-dev \
+   ;
+ 
++# Build HEIC and AVIF codecs into libheif so the runtime needs no codec plugins.
++FROM media-build AS libheif
++
++# renovate: datasource=github-releases depName=strukturag/libheif
++ARG HEIF_VERSION=1.23.5
++ARG HEIF_URL=https://github.com/strukturag/libheif/releases/download
++
++WORKDIR /tmp/libheif
++ADD ${HEIF_URL}/v${HEIF_VERSION}/libheif-${HEIF_VERSION}.tar.gz ./
++RUN tar xf libheif-${HEIF_VERSION}.tar.gz --strip-components=1; \
++  cmake --preset release-noplugins -B build -DCMAKE_INSTALL_PREFIX=/usr/local/libheif -DCMAKE_INSTALL_LIBDIR=lib -DWITH_EXAMPLES=OFF; \
++  cmake --build build --parallel "$(nproc)"; \
++  cmake --install build;
++
+ # Create temporary libvips specific build layer
+ FROM media-build AS libvips
+ 
++COPY --from=libheif /usr/local/libheif /usr/local/libheif
++ENV PKG_CONFIG_PATH=/usr/local/libheif/lib/pkgconfig
++
+ # libvips version to compile, change with [--build-arg VIPS_VERSION="8.15.2"]
+ # renovate: datasource=github-releases depName=libvips packageName=libvips/libvips
+ ARG VIPS_VERSION=8.18.8
+@@ -222,7 +242,7 @@ RUN tar xf vips-${VIPS_VERSION}.tar.xz;
+ WORKDIR /usr/local/libvips/src/vips-${VIPS_VERSION}
+ 
+ # Configure libvips
+-RUN meson setup build --prefix /usr/local/libvips --libdir=lib -Ddeprecated=false -Dintrospection=disabled -Dmodules=disabled -Dexamples=false
++RUN meson setup build --prefix /usr/local/libvips --libdir=lib -Ddeprecated=false -Dintrospection=disabled -Dmodules=disabled -Dexamples=false -Dheif=enabled
+ 
+ WORKDIR /usr/local/libvips/src/vips-${VIPS_VERSION}/build
+ 
+@@ -308,6 +328,7 @@ ARG TARGETPLATFORM
+ COPY .ruby-version Gemfile* /opt/mastodon/
+ 
+ # Copy libvips for gems that need it during install
++COPY --from=libheif /usr/local/libheif/lib /usr/local/lib
+ COPY --from=libvips /usr/local/libvips/lib /usr/local/lib
+ COPY --from=libvips /usr/local/libvips/include /usr/local/include
+ 
+@@ -357,6 +378,7 @@ RUN \
+ 
+ # Copy libvips components into layer for precompiler
+ COPY --from=libvips /usr/local/libvips/bin /usr/local/bin
++COPY --from=libheif /usr/local/libheif/lib /usr/local/lib
+ COPY --from=libvips /usr/local/libvips/lib /usr/local/lib
+ # Copy bundler packages into layer for precompiler
+ COPY --from=bundler /opt/mastodon /opt/mastodon/
+@@ -385,6 +407,7 @@ COPY --from=precompiler /opt/mastodon/public/assets /opt/mastodon/public/assets
+ COPY --from=bundler /usr/local/bundle/ /usr/local/bundle/
+ # Copy libvips components to layer
+ COPY --from=libvips /usr/local/libvips/bin /usr/local/bin
++COPY --from=libheif /usr/local/libheif/lib /usr/local/lib
+ COPY --from=libvips /usr/local/libvips/lib /usr/local/lib
+ # Copy ffpmeg components to layer
+ COPY --from=ffmpeg /usr/local/ffmpeg/bin /usr/local/bin

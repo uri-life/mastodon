@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 12:41:06 +0900
+Subject: [PATCH] Remove server hero image component
+
+
+diff --git a/app/javascript/mastodon/components/server_banner.jsx b/app/javascript/mastodon/components/server_banner.jsx
+index 3c0ebb4..c8c9476 100644
+--- a/app/javascript/mastodon/components/server_banner.jsx
++++ b/app/javascript/mastodon/components/server_banner.jsx
+@@ -3,13 +3,10 @@ import { PureComponent } from 'react';
+ 
+ import { FormattedMessage, defineMessages } from 'react-intl';
+ 
+-import { NavLink } from 'react-router-dom';
+-
+ import { connect } from 'react-redux';
+ 
+ import { fetchServer } from 'mastodon/actions/server';
+ import { Account } from 'mastodon/components/account';
+-import { ServerHeroImage } from 'mastodon/components/server_hero_image';
+ import { ShortNumber } from 'mastodon/components/short_number';
+ import { Skeleton } from 'mastodon/components/skeleton';
+ import { domain } from 'mastodon/initial_state';
+@@ -18,7 +15,6 @@ import { injectIntl } from './intl';
+ 
+ const messages = defineMessages({
+   aboutActiveUsers: { id: 'server_banner.about_active_users', defaultMessage: 'People using this server during the last 30 days (Monthly Active Users)' },
+-  aboutThisServer: { id: 'server_banner.more_about_this_server', defaultMessage: 'More about this server'},
+ });
+ 
+ const mapStateToProps = state => ({
+@@ -48,15 +44,6 @@ class ServerBanner extends PureComponent {
+           <FormattedMessage id='server_banner.is_one_of_many' defaultMessage='{domain} is one of the many independent Mastodon servers you can use to participate in the fediverse.' values={{ domain: <strong>{domain}</strong> }} />
+         </div>
+ 
+-        <NavLink to='/about'>
+-          <ServerHeroImage
+-            blurhash={server.item?.thumbnail.blurhash}
+-            src={server.item?.thumbnail.url}
+-            alt={intl.formatMessage(messages.aboutThisServer)}
+-            className='server-banner__hero'
+-          />
+-        </NavLink>
+-
+         <div className='server-banner__description'>
+           {isLoading ? (
+             <>
+diff --git a/app/javascript/mastodon/components/server_hero_image/index.tsx b/app/javascript/mastodon/components/server_hero_image/index.tsx
+deleted file mode 100644
+index d192626..0000000
+--- a/app/javascript/mastodon/components/server_hero_image/index.tsx
++++ /dev/null
+@@ -1,42 +0,0 @@
+-import { useCallback, useState } from 'react';
+-
+-import classNames from 'classnames';
+-
+-import { AltTextBadge } from '../alt_text_badge';
+-import { Blurhash } from '../blurhash';
+-
+-import classes from './styles.module.scss';
+-
+-interface Props {
+-  withAltBadge?: boolean;
+-  alt: string;
+-  src: string;
+-  srcSet?: string;
+-  blurhash?: string;
+-  className?: string;
+-}
+-
+-export const ServerHeroImage: React.FC<Props> = ({
+-  alt,
+-  src,
+-  srcSet,
+-  blurhash,
+-  withAltBadge,
+-  className,
+-}) => {
+-  const [loaded, setLoaded] = useState(false);
+-
+-  const handleLoad = useCallback(() => {
+-    setLoaded(true);
+-  }, [setLoaded]);
+-
+-  return (
+-    <div className={classNames('image', { loaded }, className)}>
+-      {blurhash && <Blurhash hash={blurhash} className='image__preview' />}
+-      <img src={src} srcSet={srcSet} alt={alt} onLoad={handleLoad} />
+-      {withAltBadge && alt && (
+-        <AltTextBadge description={alt} className={classes.altBadge} />
+-      )}
+-    </div>
+-  );
+-};
+diff --git a/app/javascript/mastodon/components/server_hero_image/styles.module.scss b/app/javascript/mastodon/components/server_hero_image/styles.module.scss
+deleted file mode 100644
+index 7af71d2..0000000
+--- a/app/javascript/mastodon/components/server_hero_image/styles.module.scss
++++ /dev/null
+@@ -1,5 +0,0 @@
+-.altBadge {
+-  position: absolute;
+-  bottom: 8px;
+-  inset-inline-end: 8px;
+-}
+diff --git a/app/javascript/mastodon/features/about/index.jsx b/app/javascript/mastodon/features/about/index.jsx
+index 84596da..342cd49 100644
+--- a/app/javascript/mastodon/features/about/index.jsx
++++ b/app/javascript/mastodon/features/about/index.jsx
+@@ -15,7 +15,6 @@ import { injectIntl } from '@/mastodon/components/intl';
+ import { fetchServer, fetchExtendedDescription, fetchDomainBlocks  } from 'mastodon/actions/server';
+ import { Account } from 'mastodon/components/account';
+ import { Column } from '@/mastodon/components/column';
+-import { ServerHeroImage } from 'mastodon/components/server_hero_image';
+ import { Skeleton } from 'mastodon/components/skeleton';
+ import { LinkFooter} from 'mastodon/features/ui/components/link_footer';
+ 
+@@ -94,14 +93,6 @@ class About extends PureComponent {
+           id={getColumnSkipLinkId(1)}
+         >
+           <div className='about__header'>
+-            <ServerHeroImage
+-              withAltBadge
+-              alt={server.item?.thumbnail.description ?? ''}
+-              blurhash={server.item?.thumbnail.blurhash}
+-              src={server.item?.thumbnail.url}
+-              srcSet={Object.keys(server.item?.thumbnail.versions ?? {}).map((key) => `${server.item?.thumbnail.versions && server.item.thumbnail.versions[key]} ${key.replace('@', '')}`).join(', ')}
+-              className='about__header__hero'
+-            />
+             <p><FormattedMessage id='about.powered_by' defaultMessage='Decentralized social media powered by {mastodon}' values={{ mastodon: <a href='https://joinmastodon.org' className='about__mail' target='_blank' rel='noopener'>Mastodon</a> }} /></p>
+           </div>
+ 
+diff --git a/app/javascript/mastodon/features/custom_homepage/index.tsx b/app/javascript/mastodon/features/custom_homepage/index.tsx
+index 650757e..ebafffa 100644
+--- a/app/javascript/mastodon/features/custom_homepage/index.tsx
++++ b/app/javascript/mastodon/features/custom_homepage/index.tsx
+@@ -14,7 +14,6 @@ import {
+   ColumnHeaderButton,
+ } from '@/mastodon/components/column_header';
+ import { NavigationFocusTarget } from '@/mastodon/components/navigation_focus_target';
+-import { ServerHeroImage } from '@/mastodon/components/server_hero_image';
+ import { TabLink, TabList } from '@/mastodon/components/tab_list';
+ import { useIdentity } from '@/mastodon/identity_context';
+ import { domain, sso_redirect } from '@/mastodon/initial_state';
+@@ -57,19 +56,6 @@ export const CustomHomepage: React.FC = () => {
+           )
+         }
+       />
+-      <ServerHeroImage
+-        alt={server.item?.thumbnail.description ?? ''}
+-        blurhash={server.item?.thumbnail.blurhash ?? ''}
+-        src={server.item?.thumbnail.url ?? ''}
+-        srcSet={Object.keys(server.item?.thumbnail.versions ?? {})
+-          .map(
+-            (key) =>
+-              `${server.item?.thumbnail.versions?.[key]} ${key.replace('@', '')}`,
+-          )
+-          .join(', ')}
+-        className={classes.header}
+-      />
+-
+       <div className={classes.topSection}>
+         <NavigationFocusTarget as='h1'>
+           {server.item?.domain}
+diff --git a/app/javascript/mastodon/features/custom_homepage/styles.module.scss b/app/javascript/mastodon/features/custom_homepage/styles.module.scss
+index 1f87ec8..a46f79b 100644
+--- a/app/javascript/mastodon/features/custom_homepage/styles.module.scss
++++ b/app/javascript/mastodon/features/custom_homepage/styles.module.scss
+@@ -1,9 +1,5 @@
+ @use '@/styles/mastodon/mixins';
+ 
+-.header {
+-  aspect-ratio: 40/21;
+-}
+-
+ .banner {
+   margin: 16px;
+   margin-bottom: 0;
+diff --git a/app/javascript/styles/mastodon/components.scss b/app/javascript/styles/mastodon/components.scss
+index a06b580..2e92aeb 100644
+--- a/app/javascript/styles/mastodon/components.scss
++++ b/app/javascript/styles/mastodon/components.scss
+@@ -6110,18 +6110,6 @@ noscript {
+     }
+   }
+ 
+-  &__hero {
+-    display: block;
+-    border-radius: 4px;
+-    width: 100%;
+-    height: auto;
+-    margin-bottom: 20px;
+-    aspect-ratio: 1.9;
+-    border: 0;
+-    background: var(--color-bg-tertiary);
+-    object-fit: cover;
+-  }
+-
+   &__description {
+     font-size: 15px;
+     line-height: 22px;
+@@ -6663,15 +6651,6 @@ noscript {
+   &__header {
+     margin-bottom: 30px;
+ 
+-    &__hero {
+-      width: 100%;
+-      height: auto;
+-      aspect-ratio: 1.9;
+-      background: var(--color-bg-tertiary);
+-      border-radius: 8px;
+-      margin-bottom: 30px;
+-    }
+-
+     h1,
+     p {
+       text-align: center;

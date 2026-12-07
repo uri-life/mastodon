@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Mon, 7 Dec 2026 12:44:34 +0900
+Subject: [PATCH] Allow picking an emoji in an empty profile field
+
+
+diff --git a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+index 5283f54..4a3e0d4 100644
+--- a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
++++ b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+@@ -125,7 +125,7 @@ const EmojiFieldWrapper: FC<
+     inputRef: RefObject<HTMLTextAreaElement | HTMLInputElement | null>;
+   }
+ > = ({
+-  value,
++  value = '',
+   onChange,
+   children,
+   disabled,
+@@ -138,10 +138,6 @@ const EmojiFieldWrapper: FC<
+ 
+   const handlePickEmoji: OnEmojiPick = useCallback(
+     (emoji) => {
+-      if (!value) {
+-        onChange?.('');
+-        return;
+-      }
+       const position = inputRef.current?.selectionStart ?? value.length;
+       const newValue = insertEmojiAtPosition(
+         value,

@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sun, 24 May 2026 18:16:38 +0900
+Subject: [PATCH] Add Korean translations for composer modes
+
+
+diff --git a/app/javascript/mastodon/locales/custom/composer-mode/ko.json b/app/javascript/mastodon/locales/custom/composer-mode/ko.json
+new file mode 100644
+index 0000000..eda5f58
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/composer-mode/ko.json
+@@ -0,0 +1,5 @@
++{
++  "compose.input_mode.change": "입력 모드 변경",
++  "compose.input_mode.plain": "평문",
++  "compose.input_mode.unknown": "알 수 없음"
++}

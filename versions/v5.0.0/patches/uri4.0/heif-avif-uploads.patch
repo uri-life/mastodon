@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Sun, 6 Dec 2026 21:00:00 +0900
+Subject: [PATCH] Restore HEIC, HEIF and AVIF image uploads and JPEG conversion
+
+
+diff --git a/app/models/media_attachment.rb b/app/models/media_attachment.rb
+index a9e4559..63f471c 100644
+--- a/app/models/media_attachment.rb
++++ b/app/models/media_attachment.rb
+@@ -50,7 +50,7 @@ class MediaAttachment < ApplicationRecord
+   MAX_VIDEO_FRAME_RATE   = 120
+   MAX_VIDEO_FRAMES       = 36_000 # Approx. 5 minutes at 120 fps
+ 
+-  IMAGE_FILE_EXTENSIONS = %w(.jpg .jpeg .png .gif .webp).freeze # NOTE: HEIC/HEIF/AVIF are temporarily disabled for security reasons.
++  IMAGE_FILE_EXTENSIONS = %w(.jpg .jpeg .png .gif .webp .heic .heif .avif).freeze
+   VIDEO_FILE_EXTENSIONS = %w(.webm .mp4 .m4v .mov).freeze
+   AUDIO_FILE_EXTENSIONS = %w(.ogg .oga .mp3 .wav .flac .opus .aac .m4a .3gp .wma).freeze
+ 
+@@ -61,8 +61,8 @@ class MediaAttachment < ApplicationRecord
+     small
+   ).freeze
+ 
+-  IMAGE_MIME_TYPES             = %w(image/jpeg image/png image/gif image/webp).freeze # NOTE: HEIC/HEIF/AVIF are temporarily disabled for security reasons.
+-  IMAGE_CONVERTIBLE_MIME_TYPES = [].freeze # NOTE: HEIC/HEIF/AVIF are temporarily disabled for security reasons.
++  IMAGE_MIME_TYPES             = %w(image/jpeg image/png image/gif image/webp image/heic image/heif image/avif).freeze
++  IMAGE_CONVERTIBLE_MIME_TYPES = %w(image/heic image/heif image/avif).freeze
+   VIDEO_MIME_TYPES             = %w(video/webm video/mp4 video/quicktime video/ogg).freeze
+   VIDEO_CONVERTIBLE_MIME_TYPES = %w(video/webm video/quicktime).freeze
+   AUDIO_MIME_TYPES             = %w(audio/wave audio/wav audio/x-wav audio/x-pn-wave audio/vnd.wave audio/ogg audio/vorbis audio/mpeg audio/mp3 audio/webm audio/flac audio/aac audio/m4a audio/x-m4a audio/mp4 audio/3gpp video/x-ms-asf).freeze
+diff --git a/config/initializers/vips.rb b/config/initializers/vips.rb
+index 4d68e90..08d2165 100644
+--- a/config/initializers/vips.rb
++++ b/config/initializers/vips.rb
+@@ -16,6 +16,7 @@ Vips.block('VipsForeign', true)
+   VipsForeignLoadNsgif
+   VipsForeignLoadJpeg
+   VipsForeignLoadPng
++  VipsForeignLoadHeif
+   VipsForeignLoadWebp
+   VipsForeignSavePng
+   VipsForeignSaveSpng
+diff --git a/spec/models/media_attachment_spec.rb b/spec/models/media_attachment_spec.rb
+index 5a0679a..9c1ea3e 100644
+--- a/spec/models/media_attachment_spec.rb
++++ b/spec/models/media_attachment_spec.rb
+@@ -167,13 +167,13 @@ RSpec.describe MediaAttachment, :attachment_processing do
+     it_behaves_like 'static 600x400 image', 'image/webp', '.webp'
+   end
+ 
+-  describe 'avif', skip: 'HEIF temporarily disabled' do
++  describe 'avif' do
+     let(:media) { Fabricate(:media_attachment, file: attachment_fixture('600x400.avif')) }
+ 
+     it_behaves_like 'static 600x400 image', 'image/jpeg', '.jpeg'
+   end
+ 
+-  describe 'heic', skip: 'HEIF temporarily disabled' do
++  describe 'heic' do
+     let(:media) { Fabricate(:media_attachment, file: attachment_fixture('600x400.heic')) }
+ 
+     it_behaves_like 'static 600x400 image', 'image/jpeg', '.jpeg'

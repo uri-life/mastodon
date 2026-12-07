@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 12:25:25 +0900
+Subject: [PATCH] Show server rules first and move contact details to the
+ footer
+
+
+diff --git a/app/javascript/mastodon/features/about/components/rules.tsx b/app/javascript/mastodon/features/about/components/rules.tsx
+index 8fd7f2a..39118c8 100644
+--- a/app/javascript/mastodon/features/about/components/rules.tsx
++++ b/app/javascript/mastodon/features/about/components/rules.tsx
+@@ -70,12 +70,12 @@ export const RulesSection: FC<RulesSectionProps> = ({ isLoading = false }) => {
+   );
+ 
+   if (isLoading) {
+-    return <Section title={intl.formatMessage(messages.rules)} />;
++    return <Section open title={intl.formatMessage(messages.rules)} />;
+   }
+ 
+   if (rules.length === 0) {
+     return (
+-      <Section title={intl.formatMessage(messages.rules)}>
++      <Section open title={intl.formatMessage(messages.rules)}>
+         <p>
+           <FormattedMessage
+             id='about.not_available'
+@@ -87,7 +87,7 @@ export const RulesSection: FC<RulesSectionProps> = ({ isLoading = false }) => {
+   }
+ 
+   return (
+-    <Section title={intl.formatMessage(messages.rules)}>
++    <Section open title={intl.formatMessage(messages.rules)}>
+       <ol className='rules-list'>
+         {rules.map((rule) => (
+           <li key={rule.id}>
+diff --git a/app/javascript/mastodon/features/about/index.jsx b/app/javascript/mastodon/features/about/index.jsx
+index 84596da..e8fb1ab 100644
+--- a/app/javascript/mastodon/features/about/index.jsx
++++ b/app/javascript/mastodon/features/about/index.jsx
+@@ -105,25 +105,7 @@ class About extends PureComponent {
+             <p><FormattedMessage id='about.powered_by' defaultMessage='Decentralized social media powered by {mastodon}' values={{ mastodon: <a href='https://joinmastodon.org' className='about__mail' target='_blank' rel='noopener'>Mastodon</a> }} /></p>
+           </div>
+ 
+-          <div className='about__meta'>
+-            <div className='about__meta__column'>
+-              <h4><FormattedMessage id='server_banner.administered_by' defaultMessage='Administered by:' /></h4>
+-
+-              {server.item?.contact?.account?.id ? (
+-                <Account id={server.item.contact.account.id} size={36} minimal />
+-              ) : (
+-                <Skeleton width='10ch' />
+-              )}
+-            </div>
+-
+-            <hr className='about__meta__divider' />
+-
+-            <div className='about__meta__column'>
+-              <h4><FormattedMessage id='about.contact' defaultMessage='Contact:' /></h4>
+-
+-              {isLoading || !server.item?.contact?.email ? <Skeleton width='10ch' /> : <a className='about__mail' href={`mailto:${server.item.contact.email}`}>{server.item.contact.email}</a>}
+-            </div>
+-          </div>
++          <RulesSection />
+ 
+           <Section open title={intl.formatMessage(messages.title)}>
+             {extendedDescription.isLoading ? (
+@@ -146,8 +128,6 @@ class About extends PureComponent {
+             ))}
+           </Section>
+ 
+-          <RulesSection />
+-
+           <Section title={intl.formatMessage(messages.blocks)} onOpen={this.handleDomainBlocksOpen}>
+             {domainBlocks.isLoading ? (
+               <>
+@@ -179,6 +159,26 @@ class About extends PureComponent {
+             ))}
+           </Section>
+ 
++          <div className='about__meta'>
++            <div className='about__meta__column'>
++              <h4><FormattedMessage id='server_banner.administered_by' defaultMessage='Administered by:' /></h4>
++
++              {server.item?.contact?.account?.id ? (
++                <Account id={server.item.contact.account.id} size={36} minimal />
++              ) : (
++                <Skeleton width='10ch' />
++              )}
++            </div>
++
++            <hr className='about__meta__divider' />
++
++            <div className='about__meta__column'>
++              <h4><FormattedMessage id='about.contact' defaultMessage='Contact:' /></h4>
++
++              {isLoading || !server.item?.contact?.email ? <Skeleton width='10ch' /> : <a className='about__mail' href={`mailto:${server.item.contact.email}`}>{server.item.contact.email}</a>}
++            </div>
++          </div>
++
+           <LinkFooter context='about' />
+ 
+           <div className='about__footer'>

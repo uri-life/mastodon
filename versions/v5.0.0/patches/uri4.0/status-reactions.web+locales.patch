@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sat, 5 Dec 2026 22:34:36 +0900
+Subject: [PATCH] Add Korean web translations for status reactions
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/locales/custom/status-reactions/ko.json b/app/javascript/mastodon/locales/custom/status-reactions/ko.json
+new file mode 100644
+index 0000000..4b971c9
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/status-reactions/ko.json
+@@ -0,0 +1,14 @@
++{
++  "empty_column.reaction_accounts": "이 반응으로 표시할 계정이 없습니다.",
++  "empty_column.reactions": "아직 아무도 이 게시물에 반응하지 않았습니다. 누군가가 반응하면, 여기에 표시됩니다.",
++  "notification.reaction": "{name} 님이 내 게시물에 반응했습니다",
++  "notification.reaction.name_and_others_with_link": "{name} 외 <a>{count, plural, other {# 명}}</a>이 내 게시물에 반응했습니다",
++  "notifications.column_settings.reaction": "반응:",
++  "notifications.filter.reactions": "반응",
++  "status.add_reaction": "반응 추가",
++  "status.reactions_count": "{count, plural, other {{counter}}} 반응",
++  "status.reactions_load_error": "반응을 불러오지 못했습니다. 새로고침해 주세요.",
++  "status.reactions_title": "게시물 반응",
++  "status.remove_reaction": "반응 취소",
++  "status.your_reaction": "내 반응"
++}

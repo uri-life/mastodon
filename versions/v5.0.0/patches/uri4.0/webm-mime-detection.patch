@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Sun, 6 Dec 2026 21:00:00 +0900
+Subject: [PATCH] Resolve ambiguous WebM upload types from the container and
+ streams
+
+
+diff --git a/config/application.rb b/config/application.rb
+index f7d0ac5..bbd4aa4 100644
+--- a/config/application.rb
++++ b/config/application.rb
+@@ -24,6 +24,7 @@ Bundler.require(*Rails.groups)
+ 
+ require_relative '../lib/exceptions'
+ require_relative '../lib/sanitize_ext/sanitize_config'
++require_relative '../lib/paperclip/uploaded_file_adapter_extensions'
+ require_relative '../lib/paperclip/url_generator_extensions'
+ require_relative '../lib/paperclip/attachment_extensions'
+ 
+diff --git a/lib/paperclip/uploaded_file_adapter_extensions.rb b/lib/paperclip/uploaded_file_adapter_extensions.rb
+new file mode 100644
+index 0000000..506a005
+--- /dev/null
++++ b/lib/paperclip/uploaded_file_adapter_extensions.rb
+@@ -0,0 +1,25 @@
++# frozen_string_literal: true
++
++module Paperclip
++  module UploadedFileAdapterExtensions
++    private
++
++    def determine_content_type
++      detected = super
++      declared = @target.content_type.to_s.strip
++      return detected if detected == declared || %w(audio/webm video/webm).exclude?(declared)
++
++      # Some detectors identify the WebM container but misclassify its tracks.
++      return detected unless Paperclip::Commands::UnixFile.detect_content_type(@target.path).in?(%w(audio/webm video/webm))
++
++      metadata = VideoMetadataExtractor.new(@target.path)
++      return detected unless metadata.valid?
++      return 'video/webm' if metadata.video_codec
++      return 'audio/webm' if metadata.audio_codec
++
++      detected
++    end
++  end
++end
++
++Paperclip::UploadedFileAdapter.prepend(Paperclip::UploadedFileAdapterExtensions)
+diff --git a/spec/fixtures/files/av1.webm b/spec/fixtures/files/av1.webm
+new file mode 100644
+index 0000000000000000000000000000000000000000..d996daa8a86be10076d2a600d3096ee8fe0eb16d
+GIT binary patch
+literal 1381
+zcmb1gy}x+AQ(GgW({~{L)X3uWxsk)EsiizMDc7kT$Zc(8k_c`{XJh~YR#QRW*(JMt
+zcXtP`ZV~ldnHIdJaUp~!7P2lI$h+aYy9X#I6mmE{cuf=YbO=`_csEe8iB<j$#2ki5
+zuyM2?K(5-Pb$w$qzmtP+L$6O_S(=%#o}rnZp@BiTBP!pev%?_);s}uQop!E+IFHHx
+zdLv`;(T+OajR!W{@Hfn9WKh~Vr@1sQrK6Fdtu-v(G0d>Jkx}_^a|=^a6vKlF8yXdM
+zH7d+%WD4ET61uaIG4x#{1I(*T3=GMOCNwheFmQ1J?P5~@ms``I0F`CDN{cWUHFJPN
+z0Gf^%GOjl=0n^c$#ihEb|9)|zrlU5;c>jRV;ILKA$$AUIcDJw`*}~A=$OKANjE1@l
+z4=2uVWZK%{@Vo%*nWU6P0Z_6^UNqUiptRT{H8F*e$%3(AH&_;w-yCig7cWRY(2#y&
+zmh0knS3hTe7uO({cGM(aTzo6}KzA}CZKt1DimZADFvBDRGmMc5D8ne^WF{r%=jtYw
+z8K$3D=(@PWB{aw}#M9r;rG2u2ffX3(85$Wt07G%{b%^0G52v44glza!48!w*UcqOw
+z1=M7D=WV49i=H<!EN*XNU}*UB|KH*TjX(x+mNMcKVA#{Zz~lhTWKXYiIDnLjf|UXp
+znqbECMg|QABS8b^0}TueYzKe}8yFNAdI~^FZDC3SVM+r)N?8xGASs<708*L?Qn6t2
+qLLjq}0mz))$X>drh2iYK1W-XYad-dbMuzQOzykGS6HEDrMjil0uPyQb
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/fixtures/files/opus.webm b/spec/fixtures/files/opus.webm
+new file mode 100644
+index 0000000000000000000000000000000000000000..9aea7e522a568667006987ef450f161593515785
+GIT binary patch
+literal 608
+zcmb1gy}x+AQ(GgW({~{L)X3uWxsk)EsiizMDc7kT$Zc(8k_c`{XJh~YCIdm=*(JMt
+zcXtP`ZV~ldnHIdJaUp~!7P2lI$h+aYy9X#I6mmE{cuf<dAA~Ctyc;Ol#3c0wVh%$j
+z*f?4cAXjbDy1ucQ-^szZq1Pv|EX~YV&(KWI(7+(v5tZ-K+2IfkaRkWuAJ;)$mvOz3
+zvG{1mrx~15`rUWr=QJ`XZJpCxnwQei$k5j281Ekt8XUH&IazN(*zOjVBU>1n8<~_J
+zH@7ev>M}f>IKPo;Ylp-00<ghJDUAZ5?;07B7ftprC@uC#O-x~AvS4i34VDE3)8FFa
+z1<3~*(of8CUEJ>K=j`v|8syTB>d@li>&XYYlMzlzKd}f|^;DoYlY!neG68v0Aty5_
+zA81+niG{9<J6uA8978<){ao578yHxD5m1qZ0T?jIJ8vsJ`n-{0aeE^JL&Kl{|3C~;
+z7()}ru!S)KL5u~H7XnqKG60#g8`(=2wJ@ChmjH_6iM#tZH!^JR0;Z*pO^g>lG%^DK
+DrufU`
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/models/media_attachment_spec.rb b/spec/models/media_attachment_spec.rb
+index 5a0679a..27d27a6 100644
+--- a/spec/models/media_attachment_spec.rb
++++ b/spec/models/media_attachment_spec.rb
+@@ -273,6 +273,19 @@ RSpec.describe MediaAttachment, :attachment_processing do
+     end
+   end
+ 
++  describe 'WebM uploads' do
++    { 'av1.webm' => 'video/webm', 'opus.webm' => 'audio/webm' }.each do |filename, content_type|
++      it "identifies the tracks in #{filename} when MIME detection is ambiguous" do
++        allow_any_instance_of(Paperclip::ContentTypeDetector).to receive(:detect).and_return('application/octet-stream')
++        media = described_class.new(account: Fabricate.build(:account), delay_processing: true)
++        media.file = Rack::Test::UploadedFile.new(Rails.root.join('spec/fixtures/files', filename), content_type)
++
++        expect(media).to be_valid
++        expect(media.file_content_type).to eq(content_type)
++      end
++    end
++  end
++
+   it { is_expected.to validate_presence_of(:file) }
+ 
+   describe 'size limit validation' do

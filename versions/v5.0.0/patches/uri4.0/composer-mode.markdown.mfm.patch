@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 6 Dec 2026 14:29:18 +0900
+Subject: [PATCH] Federate a list-preserving MFM representation of Markdown
+ notes
+
+
+diff --git a/app/lib/markdown_formatter.rb b/app/lib/markdown_formatter.rb
+index 7c2013f..0474f15 100644
+--- a/app/lib/markdown_formatter.rb
++++ b/app/lib/markdown_formatter.rb
+@@ -43,19 +43,38 @@ class MarkdownFormatter
+     html.html_safe # rubocop:disable Rails/OutputSafety
+   end
+ 
++  protected
++
++  def formatted_fragment
++    fragment = markdown_fragment
++    restore_ordered_list_starts(fragment)
++    remove_list_whitespace(fragment)
++    fragment
++  end
++
++  def render_markdown(source)
++    # Redcarpet's explicit Markdown break can also emit a newline.
++    markdown.render(source).gsub("<br>\n", '<br>')
++  end
++
++  def markdown_extensions
++    {
++      autolink: true,
++      fenced_code_blocks: true,
++      lax_spacing: true,
++      strikethrough: true,
++      tables: false,
++    }
++  end
++
+   private
+ 
+   def markdown_fragment(source = text)
+-    # Redcarpet's explicit Markdown break can also emit a newline.
+-    html = markdown.render(source).gsub("<br>\n", '<br>')
+-    Nokogiri::HTML5.fragment(Sanitize.fragment(html, Sanitize::Config::MASTODON_STRICT))
++    Nokogiri::HTML5.fragment(Sanitize.fragment(render_markdown(source), Sanitize::Config::MASTODON_STRICT))
+   end
+ 
+   def render_html
+-    fragment = markdown_fragment
+-    restore_ordered_list_starts(fragment)
+-    remove_list_whitespace(fragment)
+-
++    fragment = formatted_fragment
+     text_options = options.except(:quoted_status).merge(multiline: false)
+     linkifiable_nodes(fragment).each do |node|
+       node.replace(Nokogiri::HTML5.fragment(TextFormatter.new(node.text, text_options).to_s))
+@@ -109,11 +128,7 @@ class MarkdownFormatter
+   def markdown
+     @markdown ||= Redcarpet::Markdown.new(
+       HtmlRenderer.new(escape_html: true, no_images: true, hard_wrap: true),
+-      autolink: true,
+-      fenced_code_blocks: true,
+-      lax_spacing: true,
+-      strikethrough: true,
+-      tables: false
++      markdown_extensions
+     )
+   end
+ 
+diff --git a/app/lib/markdown_to_mfm.rb b/app/lib/markdown_to_mfm.rb
+new file mode 100644
+index 0000000..4c4ee51
+--- /dev/null
++++ b/app/lib/markdown_to_mfm.rb
+@@ -0,0 +1,142 @@
++# frozen_string_literal: true
++
++class MarkdownToMfm < MarkdownFormatter
++  LISTS = %w(ol ul).freeze
++  BLOCKS = %w(blockquote hr ol p pre ul).freeze
++  UNINDENTED_BLOCKS = %w(blockquote pre).freeze
++  LITERAL_PARTS = /[@:#][\p{L}\p{M}\p{N}_-]+|[<>`*_~\[\]\\]/
++
++  def self.convert(text)
++    return '' if text.blank?
++
++    Rails.cache.fetch("markdown-to-mfm/v4/#{Digest::SHA256.hexdigest(text)}", expires_in: 1.day) do
++      new(text).to_s
++    end
++  rescue Nokogiri::XML::SyntaxError, ArgumentError => e
++    Rails.logger.warn { "Markdown to MFM conversion unavailable: #{e.class}" }
++    nil
++  end
++
++  def to_s
++    render_blocks(formatted_fragment.children)
++  end
++
++  protected
++
++  def markdown_extensions
++    # Keep identifiers such as @my_user and :my_emoji: intact for Misskey.
++    super.merge(no_intra_emphasis: true)
++  end
++
++  private
++
++  def markdown_fragment(source = text)
++    # The parser escapes source HTML. Retain its own code language attribute
++    # for fenced MFM, which the Mastodon HTML sanitizer removes.
++    Nokogiri::HTML5.fragment(render_markdown(source))
++  end
++
++  def render_blocks(nodes, indent = '', first_indent = indent)
++    result = +''
++    nodes.chunk { |node| BLOCKS.include?(node.name) ? node : :inline }.each do |block, children|
++      prefix = result.empty? ? first_indent : indent
++      rendered = if block == :inline
++                   indent_text(children.map { |child| render_inline(child) }.join, prefix, indent)
++                 else
++                   render_block(block, prefix, indent)
++                 end
++      next if rendered.blank?
++
++      unless result.empty?
++        result << (indent.empty? && (block == :inline || !LISTS.include?(block.name)) ? "\n\n" : "\n")
++      end
++      result << rendered
++    end
++    result
++  end
++
++  def render_block(node, prefix, indent)
++    case node.name
++    when 'ol', 'ul'
++      render_list(node, prefix, indent)
++    when 'blockquote'
++      render_blocks(node.children).split("\n").map { |line| line.empty? ? '>' : "> #{line}" }.join("\n")
++    when 'pre'
++      code = node.at_xpath('./code')
++      return plain(node.text) unless code
++
++      body = code.text.delete_suffix("\n")
++      return plain(body) if body.include?('```')
++
++      language = code['class'].to_s[/\A[\w+-]+\z/]
++      "```#{language}\n#{body}\n```"
++    when 'hr'
++      "#{prefix}───"
++    else
++      indent_text(node.children.map { |child| render_inline(child) }.join, prefix, indent)
++    end
++  end
++
++  def render_list(list, prefix, indent)
++    start = list['start'] ? list['start'].to_i : 1
++    list.xpath('./li').each_with_index.map do |item, index|
++      marker = list.name == 'ol' ? "#{start + index}." : "\u2022" # rubocop:disable Style/MiddleDot
++      first_child = item.children.find { |child| !child.text? || child.text.present? }
++      separator = UNINDENTED_BLOCKS.include?(first_child&.name) ? "\n" : ' '
++      body = render_blocks(item.children, "#{indent}  ", '')
++      "#{index.zero? ? prefix : indent}#{marker}#{separator + body if body.present?}"
++    end.join("\n")
++  end
++
++  def indent_text(text, prefix, indent)
++    return '' if text.blank?
++
++    prefix + text.sub(/\n+\z/, '').gsub(/\n(?=.)/, "\n#{indent}")
++  end
++
++  def render_inline(node)
++    return literal(node.text) if node.text?
++
++    case node.name
++    when 'code'
++      code = node.text
++      /[`\n]/.match?(code) ? plain(code) : "`#{code}`"
++    when 'a'
++      render_link(node)
++    when 'br'
++      "\n"
++    when 'strong'
++      "<b>#{render_children(node)}</b>"
++    when 'em'
++      "<i>#{render_children(node)}</i>"
++    when 'del'
++      "<s>#{render_children(node)}</s>"
++    else
++      render_children(node)
++    end
++  end
++
++  def render_children(node)
++    node.children.map { |child| render_inline(child) }.join
++  end
++
++  def render_link(node)
++    label = render_children(node)
++    href = node['href']
++    return label unless href && %r{\Ahttps?://}i.match?(href)
++
++    url = "<#{Addressable::URI.parse(href).normalize}>"
++    node.text == href ? url : "[#{label}](#{url})"
++  rescue Addressable::URI::InvalidURIError
++    label
++  end
++
++  def literal(text)
++    # Keep mentions, hashtags and emoji intact.
++    text.gsub(LITERAL_PARTS) { |part| part.size == 1 ? plain(part) : part }
++  end
++
++  def plain(text)
++    "<plain>#{text.gsub(%r{<(?=/plain>)}i, '<</plain><plain>')}</plain>"
++  end
++end
+diff --git a/app/serializers/activitypub/note_serializer.rb b/app/serializers/activitypub/note_serializer.rb
+index 030761b..43ac8e1 100644
+--- a/app/serializers/activitypub/note_serializer.rb
++++ b/app/serializers/activitypub/note_serializer.rb
+@@ -4,7 +4,7 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+   include FormattingHelper
+   include JsonLdHelper
+ 
+-  context_extensions :atom_uri, :conversation, :sensitive, :voters_count, :quotes, :interaction_policies
++  context_extensions :atom_uri, :conversation, :sensitive, :voters_count, :quotes, :interaction_policies, :misskey_content
+ 
+   attributes :id, :type, :summary,
+              :in_reply_to, :published, :url,
+@@ -15,6 +15,7 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+   attribute :content
+   attribute :content_map, if: :language?
+   attribute :source, if: :formatted_source?
++  attribute :misskey_content, key: :_misskey_content, if: :send_misskey_content?
+   attribute :updated, if: :edited?
+ 
+   has_many :virtual_attachments, key: :attachment
+@@ -66,6 +67,16 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+     }
+   end
+ 
++  def send_misskey_content?
++    object.local? && object.effective_content_type == 'text/markdown' && !misskey_content.nil?
++  end
++
++  def misskey_content
++    return @misskey_content if defined?(@misskey_content)
++
++    @misskey_content = MarkdownToMfm.convert(object.text)
++  end
++
+   def replies
+     replies = object.self_replies(5).pluck(:id, :uri)
+     last_id = replies.last&.first
+diff --git a/spec/serializers/activitypub/markdown_mfm_spec.rb b/spec/serializers/activitypub/markdown_mfm_spec.rb
+new file mode 100644
+index 0000000..867ade9
+--- /dev/null
++++ b/spec/serializers/activitypub/markdown_mfm_spec.rb
+@@ -0,0 +1,115 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++# rubocop:disable-next RSpec/DescribeClass, Style/MiddleDot -- Cross-serializer tests assert literal U+2022 bullets.
++RSpec.describe 'Markdown federation with Misskey' do
++  def payload(status, serializer = ActivityPub::NoteSerializer)
++    serialized_record_json(status, serializer, adapter: ActivityPub::Adapter)
++  end
++
++  let(:markdown) { "3. **First item**\n   - Nested item\n1. Second item\n\n> Quoted text\n\n```text\n- Example code\n```" }
++  let(:status) { Fabricate(:status, text: markdown, content_type: 'text/markdown') }
++
++  it 'sends the original source, HTML and a readable MFM list on creation' do
++    activity = payload(status, ActivityPub::CreateNoteSerializer)
++    expect(activity.fetch('@context')).to include(a_hash_including('_misskey_content' => 'https://misskey-hub.net/ns#_misskey_content'))
++    expect(activity.fetch('object')).to include(
++      'source' => { 'mediaType' => 'text/markdown', 'content' => markdown },
++      'content' => include('<ol start="3">', '<ul>', '<strong>First item</strong>'),
++      '_misskey_content' => "3. <b>First item</b>\n  • Nested item\n4. Second item\n\n> Quoted text\n\n```text\n- Example code\n```"
++    )
++  end
++
++  it 'preserves line breaks and lists introduced without a blank line in both representations' do
++    status.update!(text: "First line\nSecond line  \nThird line\n- First item\n- Second item")
++
++    expect(payload(status)).to include(
++      'content' => include('<br>', '<ul><li>First item</li><li>Second item</li></ul>'),
++      '_misskey_content' => "First line\nSecond line\nThird line\n\u2022 First item\n\u2022 Second item"
++    )
++  end
++
++  it 'follows the HTML start number for a list immediately after a paragraph', :aggregate_failures do
++    status.update!(text: "Items\n3. **Third**\n9. Fourth")
++
++    expect(payload(status)).to include(
++      'content' => include('<ol start="3"><li><strong>Third</strong></li><li>Fourth</li></ol>'),
++      '_misskey_content' => "Items\n3. <b>Third</b>\n4. Fourth"
++    )
++  end
++
++  it 'follows the HTML list structure and start numbers in nested and quoted lists', :aggregate_failures do
++    status.update!(text: "- Outer\n  5. Five\n  99. Six\n- Next\n\n> Quoted\n> 7. Seven\n> 44. Eight")
++
++    expect(payload(status)).to include(
++      'content' => include('<ul><li>Outer<ol start="5"><li>Five</li><li>Six</li></ol></li><li>Next</li></ul>', '<ol start="7"><li>Seven</li><li>Eight</li></ol>'),
++      '_misskey_content' => "• Outer\n  5. Five\n  6. Six\n• Next\n\n> Quoted\n> 7. Seven\n> 8. Eight"
++    )
++  end
++
++  it 'renders nested lists as visible MFM text and keeps escaped Markdown literal' do
++    status.update!(text: "- outer\n  1. @my_user :my_emoji: #my_tag\n  1. `- code` $[spin literal]")
++    mfm = payload(status).fetch('_misskey_content')
++    expect(mfm).to include("• outer\n  1. @my_user :my_emoji: #my_tag\n  2. ")
++    html = MfmFormatter.new(mfm).to_s
++    expect(Nokogiri::HTML5.fragment(html).text).to include('• outer', '1.', '2.', '- code', '$[spin literal]')
++    expect(html).to include('<code>- code</code>')
++    expect(html).to_not include('<i>')
++  end
++
++  it 'preserves fenced code and literal mentions and hashtags inside nested lists', :aggregate_failures do
++    status.update!(text: "- Parent\n  - Child\n\n    ```text\n    @reader #Example\n    second line\n    ```\n  - Another child\n- Next")
++    mfm = payload(status).fetch('_misskey_content')
++    html = Nokogiri::HTML5.fragment(MfmFormatter.new(mfm).to_s)
++
++    expect(mfm).to include("• Parent\n  • Child", "\n  • Another child\n• Next")
++    expect(html.at_css('pre > code')&.text).to eq("@reader #Example\nsecond line")
++    expect(html.css('a')).to be_empty
++  end
++
++  it 'preserves destinations containing semicolons and parentheses', :aggregate_failures do
++    status.update!(text: "[Guide](https://example.org/a_(b);c)\n<https://example.org/a;b>")
++    mfm = payload(status).fetch('_misskey_content')
++    html = Nokogiri::HTML5.fragment(MfmFormatter.new(mfm).to_s)
++
++    expect(html.css('a').pluck('href')).to eq(['https://example.org/a_(b);c', 'https://example.org/a;b'])
++    expect(html.css('a').first.text).to eq('Guide')
++  end
++
++  it 'omits reference definitions and decodes character references outside code', :aggregate_failures do
++    status.update!(text: "Fish &amp; chips &copy;. [A &amp; B][ref] `&amp;`\n\n[ref]: https://example.org/?x=1&amp;y=2")
++    mfm = payload(status).fetch('_misskey_content')
++    html = Nokogiri::HTML5.fragment(MfmFormatter.new(mfm).to_s)
++
++    expect(html.text).to eq('Fish & chips ©. A & B &amp;')
++    expect(html.at_css('a')['href']).to eq('https://example.org/?x=1&y=2')
++    expect(html.at_css('code').text).to eq('&amp;')
++  end
++
++  it 'derives a new compatibility body when a Markdown post is edited' do
++    payload(status)
++    status.update!(text: "- changed\n- [site](https://example.org/path)", edited_at: Time.current)
++    expect(payload(status, ActivityPub::UpdateNoteSerializer).fetch('object')).to include(
++      'source' => { 'mediaType' => 'text/markdown', 'content' => status.text },
++      '_misskey_content' => "• changed\n• [site](<https://example.org/path>)"
++    )
++  end
++
++  it 'omits the extension on plain text, native MFM and remote Markdown' do
++    remote = Fabricate(:account, domain: 'remote.example')
++    statuses = [Fabricate(:status), Fabricate(:status, content_type: MfmFormatter::MEDIA_TYPE), Fabricate(:status, account: remote, text: markdown, content_type: 'text/markdown')]
++    statuses.each { |other| expect(payload(other)).to_not have_key('_misskey_content') }
++  end
++
++  it 'still federates the original source and HTML if conversion fails', :aggregate_failures do
++    converter = instance_double(MarkdownToMfm)
++    allow(MarkdownToMfm).to receive(:new).with(markdown).and_return(converter)
++    allow(converter).to receive(:to_s).and_raise(Nokogiri::XML::SyntaxError)
++
++    note = payload(status)
++
++    expect(note).to_not have_key('_misskey_content')
++    expect(note).to include('source' => { 'mediaType' => 'text/markdown', 'content' => markdown }, 'content' => include('<ol start="3">'))
++  end
++end

@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 19:28:23 +0900
+Subject: [PATCH] Remove app download links from the About page and sidebar
+
+
+diff --git a/app/javascript/mastodon/features/navigation_panel/footer_links.tsx b/app/javascript/mastodon/features/navigation_panel/footer_links.tsx
+index 3bf3662..31b8347 100644
+--- a/app/javascript/mastodon/features/navigation_panel/footer_links.tsx
++++ b/app/javascript/mastodon/features/navigation_panel/footer_links.tsx
+@@ -93,15 +93,6 @@ export const FooterLinks: React.FC<{
+               />
+             </a>
+           </li>
+-          <li>
+-            <a
+-              href='https://joinmastodon.org/apps'
+-              target='_blank'
+-              rel='noopener'
+-            >
+-              <FormattedMessage id='footer.apps' defaultMessage='Apps' />
+-            </a>
+-          </li>
+           <li>
+             <a
+               href='https://help.joinmastodon.org/'
+diff --git a/app/javascript/mastodon/features/ui/components/link_footer.tsx b/app/javascript/mastodon/features/ui/components/link_footer.tsx
+index 6ed93cf..43bd455 100644
+--- a/app/javascript/mastodon/features/ui/components/link_footer.tsx
++++ b/app/javascript/mastodon/features/ui/components/link_footer.tsx
+@@ -88,18 +88,6 @@ export const LinkFooter: React.FC<{
+               <span className='sr-only'> Mastodon</span>
+             </a>
+           </li>
+-          <li>
+-            <a
+-              href='https://joinmastodon.org/apps'
+-              target='_blank'
+-              rel='noopener'
+-            >
+-              <FormattedMessage
+-                id='footer.get_app'
+-                defaultMessage='Get the app'
+-              />
+-            </a>
+-          </li>
+           <li>
+             <Link to='/keyboard-shortcuts'>
+               <FormattedMessage

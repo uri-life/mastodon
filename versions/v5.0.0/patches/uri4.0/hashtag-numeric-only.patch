@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0900
+Subject: [PATCH] Allow numeric-only hashtags
+
+
+diff --git a/app/javascript/mastodon/utils/hashtags.test.ts b/app/javascript/mastodon/utils/hashtags.test.ts
+index 05b79b1..f0470cf 100644
+--- a/app/javascript/mastodon/utils/hashtags.test.ts
++++ b/app/javascript/mastodon/utils/hashtags.test.ts
+@@ -1,4 +1,14 @@
+-import { inputToHashtag } from './hashtags';
++import { HASHTAG_REGEX, inputToHashtag } from './hashtags';
++
++describe('HASHTAG_REGEX', () => {
++  test.each(['0', '0123456', '１２３', '١·٢', '___'])('accepts %s', (tag) => {
++    expect(tag.match(HASHTAG_REGEX)).toEqual([tag]);
++  });
++
++  test.each(['__', '·12', '12·', '1.2'])('rejects %s', (tag) => {
++    expect(tag.match(HASHTAG_REGEX)).toBeNull();
++  });
++});
+ 
+ describe('inputToHashtag', () => {
+   test.concurrent.each([
+diff --git a/app/javascript/mastodon/utils/hashtags.ts b/app/javascript/mastodon/utils/hashtags.ts
+index 4d7102d..140c607 100644
+--- a/app/javascript/mastodon/utils/hashtags.ts
++++ b/app/javascript/mastodon/utils/hashtags.ts
+@@ -1,15 +1,17 @@
+-const HASHTAG_SEPARATORS = '_\\u00b7\\u200c';
+-export const ALPHA = '\\p{L}\\p{M}';
+-export const WORD = '\\p{L}\\p{M}\\p{N}\\p{Pc}';
++const JOINERS = '\\u00b7\\u200c';
++const ALNUM = '\\p{L}\\p{M}\\p{N}';
++export const WORD = `${ALNUM}\\p{Pc}`;
+ 
+ const buildHashtagRegex = () => {
+   try {
+-    return new RegExp(
+-      `^(([${WORD}_][${WORD}${HASHTAG_SEPARATORS}]*[${ALPHA}${HASHTAG_SEPARATORS}][${WORD}${HASHTAG_SEPARATORS}]*[${WORD}_])|([${WORD}_]*[${ALPHA}][${WORD}_]*))$`,
+-      'giu',
+-    );
++    const word = `[${WORD}]`;
++    const joined = `${word}+(?:[${JOINERS}]+${word}+)+`;
++    // A word without joiners needs an alphanumeric character or an interior underscore.
++    const plain = `(?=${word}*[${ALNUM}]|${word}+_${word})${word}+`;
++
++    return new RegExp(`^(?:${joined}|${plain})$`, 'giu');
+   } catch {
+-    return /^(\w*[a-zA-Z·]\w*)$/gi;
++    return /^(\w*[a-z0-9·]\w*)$/gi;
+   }
+ };
+ 
+diff --git a/app/models/tag.rb b/app/models/tag.rb
+index 7a0e089..d57b3aa 100644
+--- a/app/models/tag.rb
++++ b/app/models/tag.rb
+@@ -34,12 +34,16 @@ class Tag < ApplicationRecord
+ 
+   has_one :trend, class_name: 'TagTrend', inverse_of: :tag, dependent: :destroy
+ 
+-  HASHTAG_SEPARATORS = "_\u00B7\u30FB\u200c"
+-  HASHTAG_FIRST_SEQUENCE_CHUNK_ONE = "[[:word:]_][[:word:]#{HASHTAG_SEPARATORS}]*[[:alpha:]#{HASHTAG_SEPARATORS}]".freeze
+-  HASHTAG_FIRST_SEQUENCE_CHUNK_TWO = "[[:word:]#{HASHTAG_SEPARATORS}]*[[:word:]_]".freeze
+-  HASHTAG_FIRST_SEQUENCE = "(#{HASHTAG_FIRST_SEQUENCE_CHUNK_ONE}#{HASHTAG_FIRST_SEQUENCE_CHUNK_TWO})".freeze
+-  HASHTAG_LAST_SEQUENCE = '([[:word:]_]*[[:alpha:]][[:word:]_]*)'
+-  HASHTAG_NAME_PAT = "#{HASHTAG_FIRST_SEQUENCE}|#{HASHTAG_LAST_SEQUENCE}".freeze
++  HASHTAG_JOINERS = "\u00B7\u30FB\u200c"
++  HASHTAG_SEPARATORS = "_#{HASHTAG_JOINERS}".freeze
++
++  # Joiners must sit between word characters. A plain word needs an alphanumeric
++  # character or an interior underscore to qualify as a hashtag.
++  HASHTAG_NAME_PAT = /
++    [[:word:]]+(?:[#{HASHTAG_JOINERS}]+[[:word:]]+)+
++    |
++    (?=[[:word:]]*[[:alnum:]]|[[:word:]]+_[[:word:]])[[:word:]]+
++  /x
+ 
+   HASHTAG_RE = /(?<=^|[[:space:]])[#＃](#{HASHTAG_NAME_PAT})/
+   HASHTAG_NAME_RE = /\A(#{HASHTAG_NAME_PAT})\z/i
+diff --git a/spec/lib/extractor_spec.rb b/spec/lib/extractor_spec.rb
+index 8b65db5..b126cfd 100644
+--- a/spec/lib/extractor_spec.rb
++++ b/spec/lib/extractor_spec.rb
+@@ -187,10 +187,10 @@ RSpec.describe Extractor do
+       it { is_expected.to eq([{ hashtag: 'rubyのコード', indices: [0, 9] }]) }
+     end
+ 
+-    context 'with numeric-only hashtags if they resemble numbers' do
+-      let(:text) { 'This is issue #12345' }
++    context 'with a numeric-only hashtag' do
++      let(:text) { 'This is issue #01234' }
+ 
+-      it { is_expected.to be_empty }
++      it { is_expected.to eq [{ hashtag: '01234', indices: [14, 20] }] }
+     end
+ 
+     context 'when a block is given' do
+diff --git a/spec/models/tag_spec.rb b/spec/models/tag_spec.rb
+index 2ddbe77..e4f7967 100644
+--- a/spec/models/tag_spec.rb
++++ b/spec/models/tag_spec.rb
+@@ -64,6 +64,7 @@ RSpec.describe Tag do
+       end
+     end
+ 
++    it { is_expected.to allow_value('0123456').for(:name) }
+     it { is_expected.to allow_value('ａｅｓｔｈｅｔｉｃ').for(:name) }
+   end
+ 
+@@ -159,8 +160,8 @@ RSpec.describe Tag do
+       expect(subject.match('hello #one·two·three·').to_s).to eq '#one·two·three'
+     end
+ 
+-    it 'does not match purely-numeric hashtags' do
+-      expect(subject.match('hello #0123456')).to be_nil
++    it 'matches purely-numeric hashtags' do
++      expect(subject.match('hello #0123456').to_s).to eq '#0123456'
+     end
+ 
+     it 'matches hashtags immediately following the letter ß' do

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 14:15:21 +0900
+Subject: [PATCH] Transcode video and animated GIFs to M4V and audio to AAC in
+ M4A
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+
+diff --git a/app/models/media_attachment.rb b/app/models/media_attachment.rb
+index a9e4559..83df7ce 100644
+--- a/app/models/media_attachment.rb
++++ b/app/models/media_attachment.rb
+@@ -97,12 +97,13 @@ class MediaAttachment < ApplicationRecord
+   }.freeze
+ 
+   VIDEO_FORMAT = {
+-    format: 'mp4',
++    format: 'm4v',
+     content_type: 'video/mp4',
+     vfr_frame_rate_threshold: MAX_VIDEO_FRAME_RATE,
+     convert_options: {
+       output: {
+         'loglevel' => 'fatal',
++        'f' => 'mp4',
+         'preset' => 'veryfast',
+         'movflags' => 'faststart', # Move metadata to start of file so playback can begin before download finishes
+         'pix_fmt' => 'yuv420p', # Ensure color space for cross-browser compatibility
+@@ -121,10 +122,11 @@ class MediaAttachment < ApplicationRecord
+     audio_codecs: ['aac', nil].freeze,
+     colorspaces: ['yuv420p', 'yuvj420p'].freeze,
+     options: {
+-      format: 'mp4',
++      format: 'm4v',
+       convert_options: {
+         output: {
+           'loglevel' => 'fatal',
++          'f' => 'mp4',
+           'map_metadata' => '-1',
+           'movflags' => 'faststart', # Move metadata to start of file so playback can begin before download finishes
+           'c:v' => 'copy',
+@@ -153,12 +155,16 @@ class MediaAttachment < ApplicationRecord
+ 
+   AUDIO_STYLES = {
+     original: {
+-      format: 'mp3',
+-      content_type: 'audio/mpeg',
++      format: 'm4a',
++      content_type: 'audio/mp4',
+       convert_options: {
+         output: {
+           'loglevel' => 'fatal',
+-          'q:a' => 2,
++          'map' => '0:a:0',
++          'f' => 'mp4',
++          'movflags' => 'faststart', # Move metadata to start of file so playback can begin before download finishes
++          'c:a' => 'aac',
++          'b:a' => '256k',
+         }.freeze,
+       }.freeze,
+     }.freeze,
+diff --git a/config/initializers/mime_types.rb b/config/initializers/mime_types.rb
+index 4cf6bfb..4bcfc26 100644
+--- a/config/initializers/mime_types.rb
++++ b/config/initializers/mime_types.rb
+@@ -2,3 +2,5 @@
+ 
+ Mime::Type.register 'application/json', :json, %w(text/x-json application/jsonrequest application/jrd+json application/activity+json application/ld+json)
+ Mime::Type.register 'text/xml',         :xml,  %w(application/xml application/atom+xml application/xrd+xml)
++
++Rack::Mime::MIME_TYPES['.m4a'] = 'audio/mp4'
+diff --git a/config/initializers/paperclip.rb b/config/initializers/paperclip.rb
+index ece57a7..7b7152e 100644
+--- a/config/initializers/paperclip.rb
++++ b/config/initializers/paperclip.rb
+@@ -169,7 +169,10 @@ else
+ end
+ 
+ Rails.application.reloader.to_prepare do
+-  Paperclip.options[:content_type_mappings] = { csv: %w(text/plain text/csv application/csv) }
++  Paperclip.options[:content_type_mappings] = {
++    csv: %w(text/plain text/csv application/csv),
++    m4a: %w(audio/mp4 audio/MP4A-LATM video/mp4),
++  }
+ end
+ 
+ # In some places in the code, we rescue this exception, but we don't always
+diff --git a/lib/paperclip/gif_transcoder.rb b/lib/paperclip/gif_transcoder.rb
+index badbbf6..2764bcd 100644
+--- a/lib/paperclip/gif_transcoder.rb
++++ b/lib/paperclip/gif_transcoder.rb
+@@ -109,7 +109,7 @@ module Paperclip
+       final_file = Paperclip::Transcoder.make(file, options, attachment)
+ 
+       if options[:style] == :original
+-        attachment.instance.file_file_name    = "#{File.basename(attachment.instance.file_file_name, '.*')}.mp4"
++        attachment.instance.file_file_name    = "#{File.basename(attachment.instance.file_file_name, '.*')}.m4v"
+         attachment.instance.file_content_type = 'video/mp4'
+         attachment.instance.type              = MediaAttachment.types[:gifv]
+       end
+diff --git a/lib/paperclip/transcoder.rb b/lib/paperclip/transcoder.rb
+index c2017b8..e2dc821 100644
+--- a/lib/paperclip/transcoder.rb
++++ b/lib/paperclip/transcoder.rb
+@@ -39,7 +39,7 @@ module Paperclip
+ 
+         @output_options['f']       = 'image2'
+         @output_options['vframes'] = 1
+-      when 'mp4'
++      when 'mp4', 'm4v'
+         unless eligible_to_passthrough?(metadata)
+           size_limit_in_bits = MediaAttachment::VIDEO_LIMIT * 8
+           desired_bitrate = (metadata.width * metadata.height * 30 * BITS_PER_PIXEL).floor
+diff --git a/spec/models/media_attachment_spec.rb b/spec/models/media_attachment_spec.rb
+index 5a0679a..b559f1a 100644
+--- a/spec/models/media_attachment_spec.rb
++++ b/spec/models/media_attachment_spec.rb
+@@ -193,6 +193,7 @@ RSpec.describe MediaAttachment, :attachment_processing do
+       expect(media)
+         .to have_attributes(
+           type: eq('gifv'),
++          file_file_name: end_with('.m4v'),
+           file_content_type: eq('video/mp4')
+         )
+       expect(media_metadata)
+@@ -244,7 +245,8 @@ RSpec.describe MediaAttachment, :attachment_processing do
+         .to have_attributes(
+           type: eq('audio'),
+           thumbnail: be_present,
+-          file_file_name: not_eq('boop.ogg')
++          file_file_name: end_with('.m4a'),
++          file_content_type: eq('audio/mp4')
+         )
+ 
+       expect(media_metadata)

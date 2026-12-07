@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 27 May 2026 14:56:50 +0900
+Subject: [PATCH] Publish the default avatar in ActivityPub actor profiles
+
+
+diff --git a/app/serializers/activitypub/actor_serializer.rb b/app/serializers/activitypub/actor_serializer.rb
+index 796d447..359c61b 100644
+--- a/app/serializers/activitypub/actor_serializer.rb
++++ b/app/serializers/activitypub/actor_serializer.rb
+@@ -53,12 +53,18 @@ class ActivityPub::ActorSerializer < ActivityPub::Serializer
+     end
+   end
+ 
++  class AvatarSerializer < ActivityPub::ImageSerializer
++    def media_type
++      object.file? ? super : 'image/png'
++    end
++  end
++
+   has_one :endpoints, serializer: EndpointsSerializer
+ 
+-  has_one :icon,  serializer: ActivityPub::ImageSerializer, if: :avatar_exists?
++  has_one :icon,  serializer: AvatarSerializer, unless: :unavailable?
+   has_one :image, serializer: ActivityPub::ImageSerializer, if: :header_exists?
+ 
+-  delegate :suspended?, :instance_actor?, to: :object
++  delegate :suspended?, :instance_actor?, :unavailable?, to: :object
+ 
+   def id
+     ActivityPub::TagManager.instance.uri_for(object)
+@@ -129,7 +135,7 @@ class ActivityPub::ActorSerializer < ActivityPub::Serializer
+   end
+ 
+   def icon
+-    ImageWithDescription.new(object.avatar, object.avatar_description)
++    ImageWithDescription.new(object.avatar, (object.avatar_description if object.avatar?))
+   end
+ 
+   def image
+@@ -148,10 +154,6 @@ class ActivityPub::ActorSerializer < ActivityPub::Serializer
+     object.instance_actor? ? about_more_url(instance_actor: true) : short_account_url(object)
+   end
+ 
+-  def avatar_exists?
+-    !object.unavailable? && object.avatar?
+-  end
+-
+   def header_exists?
+     !object.unavailable? && object.header?
+   end
+diff --git a/spec/serializers/activitypub/actor_serializer_spec.rb b/spec/serializers/activitypub/actor_serializer_spec.rb
+index 1c8542a..a75d149 100644
+--- a/spec/serializers/activitypub/actor_serializer_spec.rb
++++ b/spec/serializers/activitypub/actor_serializer_spec.rb
+@@ -75,6 +75,24 @@ RSpec.describe ActivityPub::ActorSerializer do
+     end
+   end
+ 
++  describe 'default avatar' do
++    let(:record) { Fabricate(:account, avatar_description: 'Previous avatar') }
++
++    it 'publishes the default PNG as the actor icon' do
++      expect(subject.fetch('icon')).to match(
++        'type' => 'Image',
++        'mediaType' => 'image/png',
++        'url' => a_string_matching(%r{\Ahttps?://[^/]+/avatars/original/missing\.png\z})
++      )
++    end
++
++    context 'when the account is suspended' do
++      let(:record) { Fabricate(:account, suspended_at: Time.current, avatar: attachment_fixture('avatar.gif')) }
++
++      it { is_expected.not_to have_key('icon') }
++    end
++  end
++
+   describe 'avatar description' do
+     let(:record) { Fabricate(:account, avatar: attachment_fixture('avatar.gif'), avatar_description: 'test') }
+ 

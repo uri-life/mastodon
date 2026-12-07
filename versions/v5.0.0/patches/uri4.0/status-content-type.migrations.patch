@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 13 Aug 2026 04:14:20 +0900
+Subject: [PATCH] Add content type columns to statuses and status edits
+
+
+diff --git a/db/migrate/20260524194610_add_content_type_to_statuses.rb b/db/migrate/20260524194610_add_content_type_to_statuses.rb
+new file mode 100644
+index 0000000..1a48d90
+--- /dev/null
++++ b/db/migrate/20260524194610_add_content_type_to_statuses.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class AddContentTypeToStatuses < ActiveRecord::Migration[8.0]
++  def change
++    add_column :statuses, :content_type, :string
++    add_column :status_edits, :content_type, :string
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 7232ba7..6306c6f 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -1284,6 +1284,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+ 
+   create_table "status_edits", force: :cascade do |t|
+     t.bigint "account_id"
++    t.string "content_type"
+     t.datetime "created_at", null: false
+     t.text "media_descriptions", array: true
+     t.bigint "ordered_media_attachment_ids", array: true
+@@ -1334,6 +1335,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+   create_table "statuses", id: :bigint, default: -> { "timestamp_id('statuses'::text)" }, force: :cascade do |t|
+     t.bigint "account_id", null: false
+     t.bigint "application_id"
++    t.string "content_type"
+     t.bigint "conversation_id"
+     t.datetime "created_at", precision: nil, null: false
+     t.datetime "deleted_at", precision: nil

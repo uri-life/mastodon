@@ -1,0 +1,16 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 10:52:12 +0900
+Subject: [PATCH] Add Korean custom emoji shortcode hint
+
+
+diff --git a/config/locales/custom/emoji-compatibility/ko.yml b/config/locales/custom/emoji-compatibility/ko.yml
+new file mode 100644
+index 0000000..d793b2b
+--- /dev/null
++++ b/config/locales/custom/emoji-compatibility/ko.yml
+@@ -0,0 +1,4 @@
++ko:
++  admin:
++    custom_emojis:
++      shortcode_hint: 영숫자와 밑줄, 하이픈만 사용 가능

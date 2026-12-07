@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 10:09:23 +0900
+Subject: [PATCH] Expand custom emoji shortcode rules and raise the image size
+ limit
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+
+diff --git a/app/javascript/mastodon/features/emoji/render.test.ts b/app/javascript/mastodon/features/emoji/render.test.ts
+index a668f33..bc2ae79 100644
+--- a/app/javascript/mastodon/features/emoji/render.test.ts
++++ b/app/javascript/mastodon/features/emoji/render.test.ts
+@@ -43,12 +43,12 @@ describe('tokenizeText', () => {
+     ]);
+   });
+ 
+-  test('handles custom emoji with underscores and numbers', () => {
+-    expect(tokenizeText('Hello :smile_123:!!')).toEqual([
++  test('handles custom emoji with underscores, hyphens, and numbers', () => {
++    expect(tokenizeText('Hello :smile_123-456:!!')).toEqual([
+       'Hello ',
+       {
+         type: 'custom',
+-        code: ':smile_123:',
++        code: ':smile_123-456:',
+       },
+       '!!',
+     ]);
+@@ -71,8 +71,8 @@ describe('tokenizeText', () => {
+   });
+ 
+   test('does not capture custom emoji with invalid characters', () => {
+-    expect(tokenizeText('Hello :smile-123:!!')).toEqual([
+-      'Hello :smile-123:!!',
++    expect(tokenizeText('Hello :smile~123:!!')).toEqual([
++      'Hello :smile~123:!!',
+     ]);
+   });
+ });
+diff --git a/app/javascript/mastodon/features/emoji/utils.test.ts b/app/javascript/mastodon/features/emoji/utils.test.ts
+index 3844c81..ee7ba27 100644
+--- a/app/javascript/mastodon/features/emoji/utils.test.ts
++++ b/app/javascript/mastodon/features/emoji/utils.test.ts
+@@ -18,6 +18,8 @@ describe('isCustomEmoji', () => {
+   test.concurrent.for([
+     [':smile:', true],
+     [':smile_123:', true],
++    [':smile-123:', true],
++    [':smile_123-456:', true],
+     [':SMILE:', true],
+     ['😊', false],
+     ['foo', false],
+diff --git a/app/javascript/mastodon/features/emoji/utils.ts b/app/javascript/mastodon/features/emoji/utils.ts
+index 1722cde..f11f4ee 100644
+--- a/app/javascript/mastodon/features/emoji/utils.ts
++++ b/app/javascript/mastodon/features/emoji/utils.ts
+@@ -34,7 +34,7 @@ export function stringHasUnicodeFlags(input: string): boolean {
+ }
+ 
+ // Constant as this is supported by all browsers.
+-const CUSTOM_EMOJI_REGEX = /:([a-z0-9_]+):/i;
++const CUSTOM_EMOJI_REGEX = /:([a-z0-9_\u002D]+):/i;
+ // Use the polyfill regex or the Unicode property escapes if supported.
+ const EMOJI_REGEX = emojiRegexPolyfill?.source ?? '\\p{RGI_Emoji}';
+ 
+diff --git a/app/lib/emoji_formatter.rb b/app/lib/emoji_formatter.rb
+index 05f776c..f10fefe 100644
+--- a/app/lib/emoji_formatter.rb
++++ b/app/lib/emoji_formatter.rb
+@@ -3,7 +3,7 @@
+ class EmojiFormatter
+   include RoutingHelper
+ 
+-  DISALLOWED_BOUNDING_REGEX = /[[:alnum:]:]/
++  DISALLOWED_BOUNDING_REGEX = /[0-9A-Za-z_]/
+ 
+   attr_reader :html, :custom_emojis, :options
+ 
+diff --git a/app/models/custom_emoji.rb b/app/models/custom_emoji.rb
+index fc14375..b6f431c 100644
+--- a/app/models/custom_emoji.rb
++++ b/app/models/custom_emoji.rb
+@@ -24,16 +24,16 @@
+ class CustomEmoji < ApplicationRecord
+   include Attachmentable
+ 
+-  LIMIT = 256.kilobytes
+-  MINIMUM_SHORTCODE_SIZE = 2
+-  MAX_SHORTCODE_SIZE = 128
++  LIMIT = 1.megabyte
++  MINIMUM_SHORTCODE_SIZE = 1
++  MAX_SHORTCODE_SIZE = 256
+   MAX_FEDERATED_SHORTCODE_SIZE = 2048
+ 
+-  SHORTCODE_RE_FRAGMENT = '[a-zA-Z0-9_]{2,}'
++  SHORTCODE_RE_FRAGMENT = '[0-9A-Za-z_-]+'
+ 
+-  SCAN_RE = /(?<=[^[:alnum:]:]|\n|^)
++  SCAN_RE = /(?<=[^0-9A-Za-z_]|\n|^)
+     :(#{SHORTCODE_RE_FRAGMENT}):
+-    (?=[^[:alnum:]:]|$)/x
++    (?=[^0-9A-Za-z_]|$)/x
+   SHORTCODE_ONLY_RE = /\A#{SHORTCODE_RE_FRAGMENT}\z/
+ 
+   IMAGE_MIME_TYPES = %w(image/png image/gif image/webp).freeze
+diff --git a/config/locales/custom/emoji-compatibility/en.yml b/config/locales/custom/emoji-compatibility/en.yml
+new file mode 100644
+index 0000000..66ad651
+--- /dev/null
++++ b/config/locales/custom/emoji-compatibility/en.yml
+@@ -0,0 +1,4 @@
++en:
++  admin:
++    custom_emojis:
++      shortcode_hint: Only alphanumeric characters, underscores, and hyphens
+diff --git a/spec/lib/emoji_formatter_spec.rb b/spec/lib/emoji_formatter_spec.rb
+index e5a0efa..6f8eab7 100644
+--- a/spec/lib/emoji_formatter_spec.rb
++++ b/spec/lib/emoji_formatter_spec.rb
+@@ -41,8 +41,25 @@ RSpec.describe EmojiFormatter do
+     context 'when given text with concatenated emoji shortcodes' do
+       let(:text) { preformat_text(':coolcat::coolcat:') }
+ 
+-      it 'does not touch the shortcodes' do
+-        expect(subject).to include(':coolcat::coolcat:')
++      it 'renders both emoji' do
++        expect(Nokogiri::HTML5.fragment(subject).css('img[alt=":coolcat:"]').size).to eq(2)
++      end
++    end
++
++    context 'when a hyphenated shortcode is surrounded by Korean text' do
++      let(:emoji) { Fabricate(:custom_emoji, shortcode: 'cool-cat') }
++      let(:text) { preformat_text('안녕:cool-cat:반가워') }
++
++      it 'renders the emoji between the words' do
++        expect(subject).to match(/안녕<img [^>]*alt=":cool-cat:"[^>]*>반가워/)
++      end
++    end
++
++    context 'when a shortcode is surrounded by underscores' do
++      let(:text) { preformat_text('foo_:coolcat:_bar') }
++
++      it 'preserves the literal text' do
++        expect(subject).to include('foo_:coolcat:_bar')
+       end
+     end
+ 
+diff --git a/spec/models/custom_emoji_spec.rb b/spec/models/custom_emoji_spec.rb
+index ab757d3..1509cc8 100644
+--- a/spec/models/custom_emoji_spec.rb
++++ b/spec/models/custom_emoji_spec.rb
+@@ -69,6 +69,23 @@ RSpec.describe CustomEmoji, :attachment_processing do
+       end
+     end
+ 
++    context 'with adjacent shortcodes between Korean words' do
++      let!(:second_emoji) { Fabricate(:custom_emoji, shortcode: 'cool-dog') }
++      let(:text) { '안녕:coolcat::cool-dog:반가워' }
++
++      it 'finds both emoji' do
++        expect(subject).to contain_exactly(emojo, second_emoji)
++      end
++    end
++
++    context 'with a shortcode next to an ASCII word character' do
++      let(:text) { '_:coolcat: :coolcat:_ A:coolcat: :coolcat:9' }
++
++      it 'ignores the shortcode' do
++        expect(subject).to be_empty
++      end
++    end
++
+     context 'with html' do
+       let(:text) { '<p>Hello :coolcat:</p>' }
+ 
+@@ -91,8 +108,8 @@ RSpec.describe CustomEmoji, :attachment_processing do
+ 
+     it { is_expected.to validate_uniqueness_of(:shortcode).scoped_to(:domain) }
+     it { is_expected.to validate_length_of(:shortcode).is_at_least(described_class::MINIMUM_SHORTCODE_SIZE).is_at_most(described_class::MAX_SHORTCODE_SIZE) }
+-    it { is_expected.to allow_values('cats').for(:shortcode) }
+-    it { is_expected.to_not allow_values('@#$@#$', 'X').for(:shortcode) }
++    it { is_expected.to allow_values('cats', 'X', 'cool-cat').for(:shortcode) }
++    it { is_expected.to_not allow_values('@#$@#$').for(:shortcode) }
+ 
+     context 'when remote' do
+       subject { Fabricate.build :custom_emoji, domain: 'host.example' }

@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Fri, 4 Dec 2026 09:09:18 +0900
+Subject: [PATCH] Add status reaction storage, backfill counts, and normalize
+ emoji variants
+
+https://github.com/TheEssem/mastodon/commit/0b167295aff6d53aac21600506e4c72e633bdab2
+
+Co-authored-by: fef <owo@fef.moe>
+Co-authored-by: Jeremy Kescher <jeremy@kescher.at>
+Co-authored-by: Essem <smswessem@gmail.com>
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/db/migrate/20221124114030_create_status_reactions.rb b/db/migrate/20221124114030_create_status_reactions.rb
+new file mode 100644
+index 0000000..7e6e87e
+--- /dev/null
++++ b/db/migrate/20221124114030_create_status_reactions.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class CreateStatusReactions < ActiveRecord::Migration[6.1]
++  def change
++    create_table :status_reactions do |t|
++      t.references :account, null: false, foreign_key: { on_delete: :cascade }
++      t.references :status, null: false, foreign_key: { on_delete: :cascade }
++      t.string :name, null: false, default: ''
++      t.references :custom_emoji, null: true, foreign_key: { on_delete: :cascade }
++
++      t.timestamps
++    end
++
++    add_index :status_reactions, [:account_id, :status_id, :name], unique: true, name: :index_status_reactions_on_account_id_and_status_id
++  end
++end
+diff --git a/db/migrate/20240411044156_add_reaction_count_to_status_stat.rb b/db/migrate/20240411044156_add_reaction_count_to_status_stat.rb
+new file mode 100644
+index 0000000..cec52ff
+--- /dev/null
++++ b/db/migrate/20240411044156_add_reaction_count_to_status_stat.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++class AddReactionCountToStatusStat < ActiveRecord::Migration[7.1]
++  def change
++    add_column :status_stats, :reactions_count, :bigint, default: 0, null: false
++  end
++end
+diff --git a/db/post_migrate/20250305023754_add_reaction_counts_to_status_stat.rb b/db/post_migrate/20250305023754_add_reaction_counts_to_status_stat.rb
+new file mode 100644
+index 0000000..b1c357e
+--- /dev/null
++++ b/db/post_migrate/20250305023754_add_reaction_counts_to_status_stat.rb
+@@ -0,0 +1,33 @@
++# frozen_string_literal: true
++
++class AddReactionCountsToStatusStat < ActiveRecord::Migration[8.0]
++  disable_ddl_transaction!
++
++  class Status < ApplicationRecord
++    self.table_name = 'statuses'
++
++    has_one :status_stat, class_name: 'AddReactionCountsToStatusStat::StatusStat'
++    has_many :status_reactions, class_name: 'AddReactionCountsToStatusStat::StatusReaction'
++  end
++
++  class StatusReaction < ApplicationRecord
++    self.table_name = 'status_reactions'
++  end
++
++  class StatusStat < ApplicationRecord
++    self.table_name = 'status_stats'
++  end
++
++  def up
++    Status.unscoped.includes(:status_stat).find_each do |status|
++      reaction_count = status.status_reactions.count
++      next unless reaction_count.positive?
++
++      (status.status_stat || status.create_status_stat!).update!(reactions_count: reaction_count)
++    end
++  end
++
++  def down
++    StatusStat.unscoped.in_batches.update_all(reactions_count: 0)
++  end
++end
+diff --git a/db/post_migrate/20260520184138_normalize_status_reaction_variation_selectors.rb b/db/post_migrate/20260520184138_normalize_status_reaction_variation_selectors.rb
+new file mode 100644
+index 0000000..f2729e0
+--- /dev/null
++++ b/db/post_migrate/20260520184138_normalize_status_reaction_variation_selectors.rb
+@@ -0,0 +1,67 @@
++# frozen_string_literal: true
++
++class NormalizeStatusReactionVariationSelectors < ActiveRecord::Migration[8.1]
++  TEXT_PRESENTATIONS = [
++    '#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '©', '®', '‼', '⁉', '™', 'ℹ', '↔', '↕', '↖', '↗', '↘', '↙', '↩', '↪', '⌨', '⏏', '⏭', '⏮', '⏯', '⏱', '⏲', '⏸', '⏹', '⏺', 'Ⓜ', '▪', '▫', '▶', '◀', '◻', '◼', '☀', '☁', '☂', '☃', '☄', '☎', '☑', '☘', '☝', '☠', '☢', '☣', '☦', '☪', '☮', '☯',
++    '☸', '☹', '☺', '♀', '♂', '♟', '♠', '♣', '♥', '♦', '♨', '♻', '♾', '⚒', '⚔', '⚕', '⚖', '⚗', '⚙', '⚛', '⚜', '⚠', '⚧', '⚰', '⚱', '⛈', '⛏', '⛑', '⛓', '⛩', '⛰', '⛱', '⛴', '⛷', '⛸', '⛹', '✂', '✈', '✉', '✌', '✍', '✏', '✒', '✔', '✖', '✝', '✡', '✳', '✴', '❄', '❇', '❣', '❤', '➡', '⤴', '⤵', '⬅', '⬆', '⬇',
++    '〰', '〽', '㊗', '㊙', '🅰', '🅱', '🅾', '🅿', '🈂', '🈷', '🌡', '🌤', '🌥', '🌦', '🌧', '🌨', '🌩', '🌪', '🌫', '🌬', '🌶', '🍽', '🎖', '🎗', '🎙', '🎚', '🎛', '🎞', '🎟', '🏋', '🏌', '🏍', '🏎', '🏔', '🏕', '🏖', '🏗', '🏘', '🏙', '🏚', '🏛', '🏜', '🏝', '🏞', '🏟', '🏳', '🏵', '🏷', '🐿', '👁',
++    '📽', '🕉', '🕊', '🕯', '🕰', '🕳', '🕴', '🕵', '🕶', '🕷', '🕸', '🕹', '🖇', '🖊', '🖋', '🖌', '🖍', '🖐', '🖥', '🖨', '🖱', '🖲', '🖼', '🗂', '🗃', '🗄', '🗑', '🗒', '🗓', '🗜', '🗝', '🗞', '🗡', '🗣', '🗨', '🗯', '🗳', '🗺', '🛋', '🛍', '🛎', '🛏', '🛠', '🛡', '🛢', '🛣', '🛤', '🛥', '🛩', '🛰', '🛳'
++  ].freeze
++
++  class Notification < ApplicationRecord
++    self.table_name = 'notifications'
++    self.inheritance_column = nil
++  end
++
++  class StatusReaction < ApplicationRecord
++    self.table_name = 'status_reactions'
++  end
++
++  class StatusStat < ApplicationRecord
++    self.table_name = 'status_stats'
++  end
++
++  def up
++    affected_status_ids = Set.new
++
++    StatusReaction.where(custom_emoji_id: nil, name: TEXT_PRESENTATIONS).find_each do |reaction|
++      normalized_name = reaction.name + "\uFE0F"
++
++      duplicate = StatusReaction
++        .where(account_id: reaction.account_id, status_id: reaction.status_id, custom_emoji_id: nil, name: normalized_name)
++        .where.not(id: reaction.id)
++        .order(:created_at, :id)
++        .first
++
++      if duplicate
++        survivor, redundant = [reaction, duplicate].sort_by { |record| [record.created_at, record.id] }
++        preserve_notification(survivor.id, redundant.id)
++        redundant.delete
++        survivor.update_columns(name: normalized_name, updated_at: Time.current) if survivor.name != normalized_name
++      else
++        reaction.update_columns(name: normalized_name, updated_at: Time.current)
++      end
++
++      affected_status_ids << reaction.status_id
++    end
++
++    affected_status_ids.each do |status_id|
++      reaction_count = StatusReaction.where(status_id: status_id).count
++      status_stat = StatusStat.find_or_create_by!(status_id: status_id)
++      status_stat.update_columns(reactions_count: reaction_count, updated_at: Time.current)
++    end
++  end
++
++  def down; end
++
++  private
++
++  def preserve_notification(survivor_id, redundant_id)
++    notifications = Notification.where(activity_type: 'StatusReaction', activity_id: [survivor_id, redundant_id]).order(:id)
++    notification = notifications.first
++    return if notification.nil?
++
++    notifications.where.not(id: notification.id).delete_all
++    notification.update_columns(activity_id: survivor_id, updated_at: Time.current) if notification.activity_id != survivor_id
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 7232ba7..8312660 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -1307,6 +1307,19 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+     t.index ["status_id"], name: "index_status_pins_on_status_id"
+   end
+ 
++  create_table "status_reactions", force: :cascade do |t|
++    t.bigint "account_id", null: false
++    t.bigint "status_id", null: false
++    t.string "name", default: "", null: false
++    t.bigint "custom_emoji_id"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id", "status_id", "name"], name: "index_status_reactions_on_account_id_and_status_id", unique: true
++    t.index ["account_id"], name: "index_status_reactions_on_account_id"
++    t.index ["custom_emoji_id"], name: "index_status_reactions_on_custom_emoji_id"
++    t.index ["status_id"], name: "index_status_reactions_on_status_id"
++  end
++
+   create_table "status_stats", force: :cascade do |t|
+     t.datetime "created_at", precision: nil, null: false
+     t.bigint "favourites_count", default: 0, null: false
+@@ -1317,6 +1330,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+     t.bigint "untrusted_favourites_count"
+     t.bigint "untrusted_reblogs_count"
+     t.datetime "updated_at", precision: nil, null: false
++    t.bigint "reactions_count", default: 0, null: false
+     t.index ["status_id"], name: "index_status_stats_on_status_id", unique: true
+   end
+ 
+@@ -1712,6 +1726,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+   add_foreign_key "status_edits", "statuses", on_delete: :cascade
+   add_foreign_key "status_pins", "accounts", name: "fk_d4cb435b62", on_delete: :cascade
+   add_foreign_key "status_pins", "statuses", on_delete: :cascade
++  add_foreign_key "status_reactions", "accounts", on_delete: :cascade
++  add_foreign_key "status_reactions", "custom_emojis", on_delete: :cascade
++  add_foreign_key "status_reactions", "statuses", on_delete: :cascade
+   add_foreign_key "status_stats", "statuses", on_delete: :cascade
+   add_foreign_key "status_trends", "accounts", on_delete: :cascade
+   add_foreign_key "status_trends", "statuses", on_delete: :cascade

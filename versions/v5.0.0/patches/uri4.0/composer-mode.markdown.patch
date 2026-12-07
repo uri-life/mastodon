@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sun, 24 May 2026 19:57:17 +0000
+Subject: [PATCH] Enable Markdown posts in the composer and ActivityPub
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/features/compose/content_types/markdown.ts b/app/javascript/mastodon/features/compose/content_types/markdown.ts
+new file mode 100644
+index 0000000..69516e9
+--- /dev/null
++++ b/app/javascript/mastodon/features/compose/content_types/markdown.ts
+@@ -0,0 +1,11 @@
++import { defineMessage } from 'react-intl';
++
++import type { ComposeMode } from '../content_types';
++
++export const composeMode = {
++  contentType: 'text/markdown',
++  label: defineMessage({
++    id: 'compose.input_mode.markdown',
++    defaultMessage: 'Markdown',
++  }),
++} satisfies ComposeMode;
+diff --git a/app/javascript/mastodon/locales/custom/composer-mode.markdown/en.json b/app/javascript/mastodon/locales/custom/composer-mode.markdown/en.json
+new file mode 100644
+index 0000000..1a157de
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/composer-mode.markdown/en.json
+@@ -0,0 +1,3 @@
++{
++  "compose.input_mode.markdown": "Markdown"
++}
+diff --git a/app/lib/markdown_formatter.rb b/app/lib/markdown_formatter.rb
+new file mode 100644
+index 0000000..7c2013f
+--- /dev/null
++++ b/app/lib/markdown_formatter.rb
+@@ -0,0 +1,128 @@
++# frozen_string_literal: true
++
++class MarkdownFormatter
++  include RoutingHelper
++
++  SKIP_LINKIFY_ANCESTORS = %w(a code pre).freeze
++
++  class HtmlRenderer < Redcarpet::Render::HTML
++    def linebreak
++      # With hard wrapping, a newline emitted after an explicit break adds a second break.
++      '<br>'
++    end
++  end
++
++  ORDERED_ITEM_PREFIX = /^([ \t]*(?:>[ \t]*)*)([0-9]+)(\.[ \t]+)/
++
++  attr_reader :text, :options
++
++  def self.entities(text)
++    new(text).entities
++  end
++
++  def entities
++    entities = linkifiable_nodes(markdown_fragment).flat_map do |node|
++      TextFormatter.new(node.text).entities
++    end
++
++    {
++      'mentions' => entities.pluck(:screen_name).compact.uniq,
++      'hashtags' => entities.pluck(:hashtag).compact.uniq,
++    }
++  end
++
++  def initialize(text, options = {})
++    @text = text
++    @options = options
++  end
++
++  def to_s
++    html = text.blank? ? '' : render_html
++    html = add_quote_fallback(html) if options[:quoted_status].present?
++
++    html.html_safe # rubocop:disable Rails/OutputSafety
++  end
++
++  private
++
++  def markdown_fragment(source = text)
++    # Redcarpet's explicit Markdown break can also emit a newline.
++    html = markdown.render(source).gsub("<br>\n", '<br>')
++    Nokogiri::HTML5.fragment(Sanitize.fragment(html, Sanitize::Config::MASTODON_STRICT))
++  end
++
++  def render_html
++    fragment = markdown_fragment
++    restore_ordered_list_starts(fragment)
++    remove_list_whitespace(fragment)
++
++    text_options = options.except(:quoted_status).merge(multiline: false)
++    linkifiable_nodes(fragment).each do |node|
++      node.replace(Nokogiri::HTML5.fragment(TextFormatter.new(node.text, text_options).to_s))
++    end
++
++    Sanitize.fragment(fragment.to_html, Sanitize::Config::MASTODON_STRICT)
++  end
++
++  def linkifiable_nodes(fragment)
++    fragment.xpath('.//text()[normalize-space()]').reject do |node|
++      node.ancestors.any? { |ancestor| SKIP_LINKIFY_ANCESTORS.include?(ancestor.name) }
++    end
++  end
++
++  def remove_list_whitespace(fragment)
++    # Formatting newlines inside lists become blank lines under white-space: pre-wrap.
++    fragment.xpath('.//ul/text()[not(normalize-space())] | .//ol/text()[not(normalize-space())]').remove
++    fragment.css('li > ul, li > ol').each do |list|
++      before = list.previous_sibling
++      after = list.next_sibling
++      before.content = before.content.sub(/\n+\z/, '') if before&.text?
++      after.content = after.content.sub(/\A\n+/, '') if after&.text?
++    end
++  end
++
++  def restore_ordered_list_starts(fragment)
++    lists = fragment.css('ol')
++    return if lists.empty? || text.scan(ORDERED_ITEM_PREFIX).none? { |_, digits, _| digits.to_i != 1 }
++
++    # Redcarpet drops start numbers. Ask the same parser where the source markers land
++    # and copy only the numbers back, leaving the original HTML intact.
++    marker = "\u{F0000}"
++    marker += "\u{F0000}" while text.include?(marker)
++    ordinal = /#{marker}([0-9]+)#{marker}/
++    annotated = text.gsub(ORDERED_ITEM_PREFIX) do |prefix|
++      "#{prefix}#{marker}#{Regexp.last_match(2)}#{marker}"
++    end
++
++    annotated_lists = markdown_fragment(annotated).css('ol')
++    return unless annotated_lists.size == lists.size
++
++    lists.zip(annotated_lists) do |list, annotated_list|
++      first_item = annotated_list.at_xpath('./li[1]')
++      number = first_item&.content&.lstrip&.[](/\A#{ordinal}/, 1)
++      next unless number && number.to_i != 1 && list.content == annotated_list.content.gsub(ordinal, '')
++
++      list['start'] = number.to_i.to_s
++    end
++  end
++
++  def markdown
++    @markdown ||= Redcarpet::Markdown.new(
++      HtmlRenderer.new(escape_html: true, no_images: true, hard_wrap: true),
++      autolink: true,
++      fenced_code_blocks: true,
++      lax_spacing: true,
++      strikethrough: true,
++      tables: false
++    )
++  end
++
++  def add_quote_fallback(html)
++    url = ActivityPub::TagManager.instance.url_for(options[:quoted_status]) || ActivityPub::TagManager.instance.uri_for(options[:quoted_status])
++    return html if url.blank? || html.include?(url)
++
++    <<~HTML.squish
++      <p class="quote-inline">RE: #{TextFormatter.shortened_link(url)}</p>#{html}
++    HTML
++  end
++end
+diff --git a/config/initializers/markdown_formatter.rb b/config/initializers/markdown_formatter.rb
+new file mode 100644
+index 0000000..641d4b9
+--- /dev/null
++++ b/config/initializers/markdown_formatter.rb
+@@ -0,0 +1,3 @@
++# frozen_string_literal: true
++
++Rails.configuration.x.status_formatters['text/markdown'] = 'MarkdownFormatter'
+diff --git a/spec/lib/activitypub/activity/create_spec.rb b/spec/lib/activitypub/activity/create_spec.rb
+index f17318f..385dfd7 100644
+--- a/spec/lib/activitypub/activity/create_spec.rb
++++ b/spec/lib/activitypub/activity/create_spec.rb
+@@ -291,6 +291,26 @@ RSpec.describe ActivityPub::Activity::Create do
+         end
+       end
+ 
++      context 'with Markdown source' do
++        let(:object_json) do
++          build_object(
++            content: '<p><strong>Lorem ipsum</strong></p>',
++            source: {
++              content: '**Lorem ipsum**',
++              mediaType: 'text/markdown',
++            }
++          )
++        end
++
++        it 'creates status with raw Markdown source and content type', :aggregate_failures do
++          expect { subject.perform }.to change(sender.statuses, :count).by(1)
++
++          status = sender.statuses.first
++          expect(status.text).to eq '**Lorem ipsum**'
++          expect(status.content_type).to eq 'text/markdown'
++        end
++      end
++
+       context 'when public with explicit public address' do
+         let(:object_json) do
+           build_object(
+diff --git a/spec/lib/activitypub/parser/status_parser_spec.rb b/spec/lib/activitypub/parser/status_parser_spec.rb
+index 3084f3f..12dc021 100644
+--- a/spec/lib/activitypub/parser/status_parser_spec.rb
++++ b/spec/lib/activitypub/parser/status_parser_spec.rb
+@@ -49,6 +49,30 @@ RSpec.describe ActivityPub::Parser::StatusParser do
+     )
+   end
+ 
++  context 'when the object includes Markdown source' do
++    let(:object_json) do
++      {
++        id: [ActivityPub::TagManager.instance.uri_for(sender), 'post1'].join('/'),
++        type: 'Note',
++        to: 'https://www.w3.org/ns/activitystreams#Public',
++        content: '<p><strong>Hello</strong></p>',
++        source: {
++          content: '**Hello**',
++          mediaType: 'text/markdown',
++        },
++        published: 1.hour.ago.utc.iso8601,
++      }
++    end
++
++    it 'uses the source content and preserves content type' do
++      expect(subject).to have_attributes(
++        text: '**Hello**',
++        processed_text: '**Hello**',
++        content_type: 'text/markdown'
++      )
++    end
++  end
++
+   context 'when the likes collection is not inlined' do
+     let(:object_json) do
+       {
+diff --git a/spec/lib/html_aware_formatter_spec.rb b/spec/lib/html_aware_formatter_spec.rb
+index b75ccb0..f7a250a 100644
+--- a/spec/lib/html_aware_formatter_spec.rb
++++ b/spec/lib/html_aware_formatter_spec.rb
+@@ -13,6 +13,14 @@ RSpec.describe HtmlAwareFormatter do
+       it 'returns formatted text' do
+         expect(subject).to eq '<p>Foo bar</p>'
+       end
++
++      context 'with Markdown content type' do
++        subject { described_class.new('**Foo**', local, content_type: 'text/markdown').to_s }
++
++        it 'renders Markdown' do
++          expect(subject).to include '<strong>Foo</strong>'
++        end
++      end
+     end
+ 
+     context 'when remote' do
+diff --git a/spec/lib/markdown_formatter_spec.rb b/spec/lib/markdown_formatter_spec.rb
+new file mode 100644
+index 0000000..971dc09
+--- /dev/null
++++ b/spec/lib/markdown_formatter_spec.rb
+@@ -0,0 +1,92 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe MarkdownFormatter do
++  describe '#to_s' do
++    subject { described_class.new(text).to_s }
++
++    context 'with Markdown formatting' do
++      let(:text) { "# Heading\n\n- **bold** and _emphasis_\n- [Mastodon](https://joinmastodon.org)\n\n`code`" }
++
++      it 'renders supported Markdown as sanitized HTML', :aggregate_failures do
++        expect(subject).to include('<p><strong>Heading</strong></p>')
++        expect(subject).to include('<ul>')
++        expect(subject).to include('<strong>bold</strong>')
++        expect(subject).to include('<em>emphasis</em>')
++        expect(subject).to include('<a href="https://joinmastodon.org"')
++        expect(subject).to include('<code>code</code>')
++      end
++    end
++
++    context 'with single newlines and explicit line breaks' do
++      let(:text) { "First line\nSecond line  \nThird line\n\nNext paragraph" }
++
++      it 'shows both types of line break once and keeps separate paragraphs', :aggregate_failures do
++        paragraphs = Nokogiri::HTML5.fragment(subject).css('p')
++
++        expect(paragraphs.length).to eq(2)
++        expect(paragraphs.first.inner_html).to eq('First line<br>Second line<br>Third line')
++        expect(paragraphs.last.text).to eq('Next paragraph')
++      end
++    end
++
++    context 'with blocks immediately after a paragraph' do
++      let(:text) { "Items\n- First item\n- Second item\n\nQuote\n> Quoted text\n\nCode\n~~~text\nfirst line\nsecond line\n~~~" }
++
++      it 'recognizes lists, quotes and fenced code without a blank line before them', :aggregate_failures do
++        fragment = Nokogiri::HTML5.fragment(subject)
++
++        expect(fragment.css('ul > li').map(&:text)).to eq(['First item', 'Second item'])
++        expect(fragment.at_css('blockquote').text.strip).to eq('Quoted text')
++        expect(fragment.at_css('pre > code').text).to eq("first line\nsecond line\n")
++      end
++    end
++
++    context 'with list items on adjacent lines' do
++      let(:text) { "- First item\ncontinued text\n  1. Nested item\n- Second item\n\n1. Ordered item\n2. Another item" }
++
++      it 'removes whitespace between items and preserves newlines within an item', :aggregate_failures do
++        fragment = Nokogiri::HTML5.fragment(subject)
++
++        expect(fragment.css('ul, ol').map { |list| list.children.map(&:name) }).to eq([%w(li li), %w(li), %w(li li)])
++        expect(fragment.at_css('ul > li').inner_html).to start_with("First item\ncontinued text<ol>")
++      end
++    end
++
++    context 'with an ordered list starting at a custom number' do
++      let(:text) { "Items\n3. **Third**\n4. Fourth\n\n- Parent\n  7. Nested\n  8. Next\n\n> 9. Quoted\n\n```text\n10. Code\n```" }
++
++      it 'preserves starting numbers in ordinary, nested and quoted lists', :aggregate_failures do
++        fragment = Nokogiri::HTML5.fragment(subject)
++
++        expect(fragment.css('ol').pluck('start')).to eq(%w(3 7 9))
++        expect(fragment.at_css('ol > li').inner_html).to eq('<strong>Third</strong>')
++        expect(fragment.at_css('pre > code').text).to eq("10. Code\n")
++      end
++    end
++
++    context 'with a quote attachment' do
++      let(:text) { "Hello **world**\n\nNext paragraph" }
++      let(:quoted_status) { Fabricate(:status) }
++
++      it 'adds one fallback outside the Markdown paragraphs', :aggregate_failures do
++        fragment = Nokogiri::HTML5.fragment(described_class.new(text, quoted_status: quoted_status).to_s)
++
++        expect(fragment.css('.quote-inline').size).to eq(1)
++        expect(fragment.children.first['class']).to eq('quote-inline')
++        expect(fragment.at_css('p + p').inner_html).to eq('Hello <strong>world</strong>')
++      end
++    end
++
++    context 'with HTML and images' do
++      let(:text) { '<script>alert("xss")</script> ![alt](https://example.com/image.png)' }
++
++      it 'escapes HTML and omits images', :aggregate_failures do
++        expect(subject).to include('&lt;script&gt;')
++        expect(subject).to_not include('<script>')
++        expect(subject).to_not include('<img')
++      end
++    end
++  end
++end
+diff --git a/spec/requests/api/v1/statuses/sources_spec.rb b/spec/requests/api/v1/statuses/sources_spec.rb
+index 5ae2663..a03c963 100644
+--- a/spec/requests/api/v1/statuses/sources_spec.rb
++++ b/spec/requests/api/v1/statuses/sources_spec.rb
+@@ -31,6 +31,16 @@ RSpec.describe 'Sources' do
+           content_type: 'text/plain',
+         })
+       end
++
++      context 'with Markdown content type' do
++        let(:status) { Fabricate(:status, text: '**Hello**', content_type: 'text/markdown') }
++
++        it 'returns the Markdown content type' do
++          subject
++
++          expect(response.parsed_body[:content_type]).to eq 'text/markdown'
++        end
++      end
+     end
+ 
+     context 'with private status of non-followed account' do
+diff --git a/spec/requests/api/v1/statuses_spec.rb b/spec/requests/api/v1/statuses_spec.rb
+index 483d390..c68fe4a 100644
+--- a/spec/requests/api/v1/statuses_spec.rb
++++ b/spec/requests/api/v1/statuses_spec.rb
+@@ -165,6 +165,18 @@ RSpec.describe '/api/v1/statuses' do
+           expect(response.parsed_body).to_not include(:content_type)
+           expect(user.account.statuses.last.content_type).to eq 'text/plain'
+         end
++
++        context 'with Markdown content type' do
++          let(:params) { { status: '**Hello world**', content_type: 'text/markdown' } }
++
++          it 'creates and renders a Markdown status', :aggregate_failures do
++            subject
++
++            expect(response).to have_http_status(200)
++            expect(response.parsed_body[:content]).to include('<strong>Hello world</strong>')
++            expect(user.account.statuses.last.content_type).to eq 'text/markdown'
++          end
++        end
+       end
+ 
+       context 'without a quote policy' do
+@@ -561,6 +573,18 @@ RSpec.describe '/api/v1/statuses' do
+           expect(response.parsed_body).to_not include(:content_type)
+           expect(status.reload).to have_attributes(text: 'I am updated', content_type: nil)
+         end
++
++        context 'with Markdown content type' do
++          let(:params) { { status: '**I am updated**', content_type: 'text/markdown' } }
++
++          it 'updates and renders the Markdown status', :aggregate_failures do
++            subject
++
++            expect(response).to have_http_status(200)
++            expect(response.parsed_body[:content]).to include('<strong>I am updated</strong>')
++            expect(status.reload.content_type).to eq 'text/markdown'
++          end
++        end
+       end
+ 
+       context 'when content type param is omitted' do
+diff --git a/spec/serializers/activitypub/note_serializer_spec.rb b/spec/serializers/activitypub/note_serializer_spec.rb
+index 2176d37..da81f46 100644
+--- a/spec/serializers/activitypub/note_serializer_spec.rb
++++ b/spec/serializers/activitypub/note_serializer_spec.rb
+@@ -126,4 +126,19 @@ RSpec.describe ActivityPub::NoteSerializer do
+       })
+     end
+   end
++
++  context 'with Markdown content type' do
++    let(:parent) { Fabricate(:status, account: account, text: '**Hello**', content_type: 'text/markdown') }
++
++    it 'renders content and includes Markdown source' do
++      expect(subject)
++        .to include(
++          'content' => include('<strong>Hello</strong>'),
++          'source' => {
++            'content' => '**Hello**',
++            'mediaType' => 'text/markdown',
++          }
++        )
++    end
++  end
+ end
+diff --git a/spec/services/activitypub/process_status_update_service_spec.rb b/spec/services/activitypub/process_status_update_service_spec.rb
+index 593471f..5d9db86 100644
+--- a/spec/services/activitypub/process_status_update_service_spec.rb
++++ b/spec/services/activitypub/process_status_update_service_spec.rb
+@@ -56,6 +56,56 @@ RSpec.describe ActivityPub::ProcessStatusUpdateService do
+       expect(TaggedCollectionResolveWorker).to have_enqueued_sidekiq_job(status.id, bogus_collection, anything)
+     end
+ 
++    context 'when the update includes Markdown source' do
++      let(:payload) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Note',
++          content: '<p><strong>Hello universe</strong></p>',
++          source: {
++            content: '**Hello universe**',
++            mediaType: 'text/markdown',
++          },
++          updated: '2021-09-08T22:39:25Z',
++        }
++      end
++
++      it 'updates text and content type from the Markdown source' do
++        subject.call(status, json, json)
++
++        expect(status.reload)
++          .to have_attributes(
++            text: '**Hello universe**',
++            content_type: 'text/markdown'
++          )
++      end
++    end
++
++    context 'when newer Markdown arrives before an older edit' do
++      it 'records a literal tag change and discards the older edit', :aggregate_failures do
++        status.update!(text: '<section>', content_type: 'text/markdown')
++        latest_time = Time.iso8601('2021-09-08T22:40:00Z')
++        latest = {
++          'type' => 'Note',
++          'source' => { 'content' => '<article>', 'mediaType' => 'text/markdown' },
++          'content' => '<p>&lt;article&gt;</p>',
++          'updated' => latest_time.iso8601,
++        }
++        older = latest.merge(
++          'source' => { 'content' => 'Earlier draft', 'mediaType' => 'text/markdown' },
++          'content' => '<p>Earlier draft</p>',
++          'updated' => (latest_time - 1.minute).iso8601
++        )
++
++        subject.call(status, latest, latest)
++        subject.call(status.reload, older, older)
++
++        expect(status.reload).to have_attributes(text: '<article>', edited_at: latest_time)
++        expect(status.edits.ordered.pluck(:text)).to eq(%w(<section> <article>))
++      end
++    end
++
+     context 'when the changes are only in sanitized-out HTML' do
+       let!(:status) { Fabricate(:status, text: '<p>Hello world <a href="https://joinmastodon.org" rel="nofollow">joinmastodon.org</a></p>', account: Fabricate(:account, domain: 'example.com')) }
+ 
+diff --git a/spec/services/fetch_link_card_service_spec.rb b/spec/services/fetch_link_card_service_spec.rb
+index 916e1d9..d269070 100644
+--- a/spec/services/fetch_link_card_service_spec.rb
++++ b/spec/services/fetch_link_card_service_spec.rb
+@@ -41,6 +41,20 @@ RSpec.describe FetchLinkCardService do
+     subject.call(status)
+   end
+ 
++  context 'with a remote Markdown status' do
++    let(:status) do
++      Fabricate(:status,
++                account: Fabricate(:account, domain: 'remote.example'),
++                content_type: 'text/markdown',
++                text: "`http://example.com/other` #Topic\n\n[Example](http://example.com/html)")
++    end
++
++    it 'uses the rendered link and skips code and hashtags', :aggregate_failures do
++      expect(status.preview_card&.url).to eq('http://example.com/html')
++      expect(a_request(:get, 'http://example.com/other')).to_not have_been_made
++    end
++  end
++
+   context 'with a local status' do
+     context 'with URL of a regular HTML page' do
+       let(:status) { Fabricate(:status, text: 'http://example.com/html') }
+diff --git a/spec/services/post_status_service_spec.rb b/spec/services/post_status_service_spec.rb
+index 7c50b0b..915753e 100644
+--- a/spec/services/post_status_service_spec.rb
++++ b/spec/services/post_status_service_spec.rb
+@@ -22,6 +22,37 @@ RSpec.describe PostStatusService do
+     expect(status.content_type).to eq 'text/plain'
+   end
+ 
++  it 'creates a Markdown status with an explicit content type' do
++    status = subject.call(Fabricate(:account), text: '**test status update**', content_type: 'text/markdown')
++
++    expect(status).to be_persisted
++    expect(status.content_type).to eq 'text/markdown'
++  end
++
++  it 'registers Markdown mentions and hashtags only in linkifiable text', :aggregate_failures do
++    reader = Fabricate(:user).account
++    code_reader = Fabricate(:user).account
++    link_reader = Fabricate(:user).account
++    text = <<~MARKDOWN
++          @#{code_reader.username} #IndentedCode
++
++      **@#{reader.username} #Visible**
++
++      `@#{code_reader.username} #InlineCode`
++      [Example](https://example.com/@#{link_reader.username}#LinkDestination)
++
++      ```text
++      @#{code_reader.username} #FencedCode
++      ```
++    MARKDOWN
++
++    status = subject.call(Fabricate(:account), text: text, content_type: 'text/markdown')
++
++    expect(status.reload.text).to eq(text)
++    expect(status.active_mentions.map(&:account_id)).to contain_exactly(reader.id)
++    expect(status.tags.pluck(:name)).to contain_exactly('visible')
++  end
++
+   it 'creates a new response status' do
+     in_reply_to_status = Fabricate(:status)
+     account = Fabricate(:account)
+diff --git a/spec/services/update_status_service_spec.rb b/spec/services/update_status_service_spec.rb
+index 3cc84a5..ce376f8 100644
+--- a/spec/services/update_status_service_spec.rb
++++ b/spec/services/update_status_service_spec.rb
+@@ -82,6 +82,44 @@ RSpec.describe UpdateStatusService do
+       expect(status.reload).to have_attributes(content_type: nil, edited_at: nil)
+       expect(status.edits).to be_empty
+     end
++
++    context 'when content type changes to Markdown' do
++      let(:status) { Fabricate(:status, text: 'Foo', content_type: nil) }
++
++      it 'updates content type and saves edit history' do
++        subject.call(status, status.account_id, text: '**Foo**', content_type: 'text/markdown')
++
++        expect(status.reload.content_type)
++          .to eq 'text/markdown'
++        expect(status.edits.ordered.pluck(:text, :content_type))
++          .to eq [['Foo', nil], ['**Foo**', 'text/markdown']]
++      end
++    end
++
++    context 'when Markdown entities move into code' do
++      it 'removes the active mention and hashtag', :aggregate_failures do
++        reader = Fabricate(:user).account
++        text = "@#{reader.username} #Discussion"
++        status = PostStatusService.new.call(Fabricate(:account), text: text, content_type: 'text/markdown')
++
++        subject.call(status, status.account_id, text: "`#{text}`")
++
++        expect(status.reload.active_mentions).to be_empty
++        expect(status.tags).to be_empty
++      end
++    end
++
++    context 'when switching from Markdown to plain text without changing the source' do
++      let(:status) { Fabricate(:status, text: '**Foo**', content_type: 'text/markdown') }
++
++      it 'updates the format and keeps the original format in the edit history', :aggregate_failures do
++        subject.call(status, status.account_id, text: '**Foo**', content_type: 'text/plain')
++
++        expect(status.reload).to have_attributes(text: '**Foo**', content_type: 'text/plain')
++        expect(status.edits.ordered.pluck(:text, :content_type))
++          .to eq [['**Foo**', 'text/markdown'], ['**Foo**', 'text/plain']]
++      end
++    end
+   end
+ 
+   context 'when content warning changes' do

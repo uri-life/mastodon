@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Tue, 27 May 2025 16:48:13 +0900
+Subject: [PATCH 1/2] Add Git repository information to Dockerfile
+
+
+diff --git a/Dockerfile b/Dockerfile
+index 0d80c25..da4456e 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -30,6 +30,10 @@ FROM ${BASE_REGISTRY}/ruby:${RUBY_VERSION}-slim-${DEBIAN_VERSION} AS ruby
+ ARG MASTODON_VERSION_PRERELEASE=""
+ # Append build metadata or fork information to version.rb [--build-arg MASTODON_VERSION_METADATA="pr-123456"]
+ ARG MASTODON_VERSION_METADATA=""
++# Source code link shown in the web footer
++ARG GITHUB_REPOSITORY=""
++ARG SOURCE_BASE_URL=""
++ARG SOURCE_TAG=""
+ # Will be available as Mastodon::Version.source_commit
+ ARG SOURCE_COMMIT=""
+ 
+@@ -50,6 +54,9 @@ ARG GID="991"
+ ENV \
+   MASTODON_VERSION_PRERELEASE="${MASTODON_VERSION_PRERELEASE}" \
+   MASTODON_VERSION_METADATA="${MASTODON_VERSION_METADATA}" \
++  GITHUB_REPOSITORY="${GITHUB_REPOSITORY}" \
++  SOURCE_BASE_URL="${SOURCE_BASE_URL}" \
++  SOURCE_TAG="${SOURCE_TAG}" \
+   SOURCE_COMMIT="${SOURCE_COMMIT}" \
+   RAILS_SERVE_STATIC_FILES="${RAILS_SERVE_STATIC_FILES}" \
+   RUBY_YJIT_ENABLE="${RUBY_YJIT_ENABLE}" \
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 28 May 2025 04:10:29 +0000
+Subject: [PATCH 2/2] Use presence to determine whether to use the default
+
+
+diff --git a/config/mastodon.yml b/config/mastodon.yml
+index a954446..a454d62 100644
+--- a/config/mastodon.yml
++++ b/config/mastodon.yml
+@@ -9,9 +9,9 @@ shared:
+     api_url: <%= ENV.fetch('DONATION_CAMPAIGNS_URL', nil)&.to_json %>
+     environment: <%= ENV.fetch('DONATION_CAMPAIGNS_ENVIRONMENT', nil)&.to_json %>
+   source:
+-    base_url: <%= ENV.fetch('SOURCE_BASE_URL', nil)&.to_json %>
+-    repository: <%= ENV.fetch('GITHUB_REPOSITORY', 'mastodon/mastodon') %>
+-    tag: <%= ENV.fetch('SOURCE_TAG', nil) %>
++    base_url: <%= ENV['SOURCE_BASE_URL'].presence&.to_json %>
++    repository: <%= (ENV['GITHUB_REPOSITORY'].presence || 'mastodon/mastodon').to_json %>
++    tag: <%= ENV['SOURCE_TAG'].presence&.to_json %>
+   version:
+     metadata: <%= ENV.fetch('MASTODON_VERSION_METADATA', nil)&.to_json %>
+     prerelease: <%= ENV.fetch('MASTODON_VERSION_PRERELEASE', nil)&.to_json %>

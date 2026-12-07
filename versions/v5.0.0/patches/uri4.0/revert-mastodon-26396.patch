@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 25 May 2026 07:41:27 +0900
+Subject: [PATCH] Revert "Change: Block GPTBot (#26396)"
+
+This reverts commit 405f141fe0c5ad3aa45643500f91be2b1d539554.
+
+diff --git a/app/controllers/robots_controller.rb b/app/controllers/robots_controller.rb
+index 1c0b2d1..0564709 100644
+--- a/app/controllers/robots_controller.rb
++++ b/app/controllers/robots_controller.rb
+@@ -17,7 +17,6 @@ class RobotsController < ActionController::Base # rubocop:disable Rails/Applicat
+     User-agent: FacebookBot
+     User-agent: Google-CloudVertexBot
+     User-agent: Google-Extended
+-    User-agent: GPTBot
+     User-agent: ImagesiftBot
+     User-agent: LinerBot
+     User-agent: Meta-ExternalAgent

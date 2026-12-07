@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 27 May 2026 16:28:22 +0900
+Subject: [PATCH] Expand profile limits and wrap profile field content
+
+
+diff --git a/app/javascript/mastodon/components/account_header/styles.module.scss b/app/javascript/mastodon/components/account_header/styles.module.scss
+index 69b5e83..c748b85 100644
+--- a/app/javascript/mastodon/components/account_header/styles.module.scss
++++ b/app/javascript/mastodon/components/account_header/styles.module.scss
+@@ -282,6 +282,8 @@ $button-fallback-breakpoint: $button-breakpoint + 55px;
+   --col-span: 1;
+ 
+   grid-column: span var(--col-span);
++  grid-template-rows: auto auto;
++  min-width: 0;
+   position: relative;
+ 
+   @for $col from 2 through 4 {
+@@ -299,6 +301,8 @@ $button-fallback-breakpoint: $button-breakpoint + 55px;
+   }
+ 
+   :is(dt, dd) {
++    white-space: normal;
++    overflow-wrap: anywhere;
+     text-overflow: initial;
+ 
+     // Override the MiniCard link styles
+diff --git a/app/models/account.rb b/app/models/account.rb
+index dee5ce1..aba24db 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -68,7 +68,7 @@ class Account < ApplicationRecord
+   BACKGROUND_REFRESH_INTERVAL = 1.week.freeze
+   REFRESH_DEADLINE = 6.hours
+   STALE_THRESHOLD = 1.day
+-  DEFAULT_FIELDS_SIZE = 4
++  DEFAULT_FIELDS_SIZE = 12
+   INSTANCE_ACTOR_ID = -99
+   INSTANCE_ACTOR_USERNAME = 'mastodon.internal'
+ 
+@@ -84,8 +84,8 @@ class Account < ApplicationRecord
+   URL_PREFIX_RE = %r{\Ahttp(s?)://[^/]+}
+   USERNAME_ONLY_RE = /\A#{USERNAME_RE}\z/i
+   USERNAME_LENGTH_LIMIT = 30
+-  DISPLAY_NAME_LENGTH_LIMIT = 40
+-  NOTE_LENGTH_LIMIT = 500
++  DISPLAY_NAME_LENGTH_LIMIT = 120
++  NOTE_LENGTH_LIMIT = 4000
+ 
+   # Hard limits for federated content
+   USERNAME_LENGTH_HARD_LIMIT = 2048

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 27 May 2026 15:31:19 +0900
+Subject: [PATCH] Increase status character limit to 2026
+
+
+diff --git a/app/javascript/mastodon/features/compose/components/selectors.ts b/app/javascript/mastodon/features/compose/components/selectors.ts
+index 5bbcf8c..baa1b5e 100644
+--- a/app/javascript/mastodon/features/compose/components/selectors.ts
++++ b/app/javascript/mastodon/features/compose/components/selectors.ts
+@@ -8,7 +8,7 @@ import type { ComposeType } from '@/mastodon/reducers/slices/composer';
+ import { createAppSelector } from '@/mastodon/store';
+ import { DAY, MINUTE } from '@/mastodon/utils/time';
+ 
+-import { countableText } from '../util/counter';
++import { countableText, statusCharacterLimit } from '../util/counter';
+ 
+ export const selectComposePrivacy = createAppSelector(
+   [
+@@ -68,7 +68,7 @@ export const selectComposeCharsCount = createAppSelector(
+     return {
+       text,
+       allText,
+-      max: maxChars ?? 500,
++      max: statusCharacterLimit(maxChars),
+       current: length(allText),
+     };
+   },
+diff --git a/app/javascript/mastodon/features/compose/util/counter.ts b/app/javascript/mastodon/features/compose/util/counter.ts
+index d3ae31f..68beec4 100644
+--- a/app/javascript/mastodon/features/compose/util/counter.ts
++++ b/app/javascript/mastodon/features/compose/util/counter.ts
+@@ -10,3 +10,10 @@ export function countableText(inputText: string) {
+     'xxxxxxxxxxxxxxxxxxxxxxx',
+   );
+ }
++
++export function statusCharacterLimit(configuredLimit?: number) {
++  // Before the instance configuration loads, use the current year in Korea.
++  return (
++    configuredLimit ?? new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCFullYear()
++  );
++}
+diff --git a/app/javascript/mastodon/reducers/slices/composer.ts b/app/javascript/mastodon/reducers/slices/composer.ts
+index be1660b..b3bbe85 100644
+--- a/app/javascript/mastodon/reducers/slices/composer.ts
++++ b/app/javascript/mastodon/reducers/slices/composer.ts
+@@ -28,7 +28,7 @@ import type {
+   ApiStatusJSON,
+   StatusVisibility,
+ } from '@/mastodon/api_types/statuses';
+-import { countableText } from '@/mastodon/features/compose/util/counter';
++import { countableText, statusCharacterLimit } from '@/mastodon/features/compose/util/counter';
+ import {
+   createAppSelector,
+   createAppThunk,
+@@ -347,8 +347,9 @@ export const submitComposer = createAppThunk(
+       dispatch(composerSlice.actions.addError('empty'));
+     }
+ 
+-    const maxChars =
+-      server.server.item?.configuration.statuses.max_characters ?? 500;
++    const maxChars = statusCharacterLimit(
++      server.server.item?.configuration.statuses.max_characters,
++    );
+     const textLength = length(countableText(text));
+     if (textLength > maxChars) {
+       dispatch(composerSlice.actions.addError('too-long'));
+diff --git a/app/serializers/rest/instance_serializer.rb b/app/serializers/rest/instance_serializer.rb
+index a4d6909..6f4e781 100644
+--- a/app/serializers/rest/instance_serializer.rb
++++ b/app/serializers/rest/instance_serializer.rb
+@@ -83,7 +83,7 @@ class REST::InstanceSerializer < ActiveModel::Serializer
+       },
+ 
+       statuses: {
+-        max_characters: StatusLengthValidator::MAX_CHARS,
++        max_characters: [StatusLengthValidator::MAX_CHARS, Time.now.year].min, # rubocop:disable Rails/TimeZone
+         max_media_attachments: Status::MEDIA_ATTACHMENTS_LIMIT,
+         characters_reserved_per_url: StatusLengthValidator::URL_PLACEHOLDER_CHARS,
+       },
+diff --git a/app/serializers/rest/v1/instance_serializer.rb b/app/serializers/rest/v1/instance_serializer.rb
+index a1d51f5..490c3d3 100644
+--- a/app/serializers/rest/v1/instance_serializer.rb
++++ b/app/serializers/rest/v1/instance_serializer.rb
+@@ -55,7 +55,7 @@ class REST::V1::InstanceSerializer < ActiveModel::Serializer
+       },
+ 
+       statuses: {
+-        max_characters: StatusLengthValidator::MAX_CHARS,
++        max_characters: [StatusLengthValidator::MAX_CHARS, Time.now.year].min, # rubocop:disable Rails/TimeZone
+         max_media_attachments: Status::MEDIA_ATTACHMENTS_LIMIT,
+         characters_reserved_per_url: StatusLengthValidator::URL_PLACEHOLDER_CHARS,
+       },
+diff --git a/app/validators/status_length_validator.rb b/app/validators/status_length_validator.rb
+index 575aaf1..c7c5d74 100644
+--- a/app/validators/status_length_validator.rb
++++ b/app/validators/status_length_validator.rb
+@@ -1,7 +1,7 @@
+ # frozen_string_literal: true
+ 
+ class StatusLengthValidator < ActiveModel::Validator
+-  MAX_CHARS = 500
++  MAX_CHARS = 2026
+   URL_PLACEHOLDER_CHARS = 23
+   URL_PLACEHOLDER = 'x' * 23
+ 

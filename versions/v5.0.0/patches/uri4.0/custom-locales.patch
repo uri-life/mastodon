@@ -1,0 +1,682 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sat, 5 Dec 2026 11:13:33 +0900
+Subject: [PATCH] Add support for custom locale overrides
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/.storybook/preview.tsx b/.storybook/preview.tsx
+index 1ead995..b3ecfe1 100644
+--- a/.storybook/preview.tsx
++++ b/.storybook/preview.tsx
+@@ -18,7 +18,7 @@ import {
+   importEmojiData,
+ } from '@/mastodon/features/emoji/loader';
+ import { IdentityContext } from '@/mastodon/identity_context';
+-import type { LocaleData } from '@/mastodon/locales';
++import { loadLocaleMessages } from '@/mastodon/locales';
+ import { reducerWithInitialState } from '@/mastodon/reducers';
+ import { defaultMiddleware } from '@/mastodon/store/store';
+ import { mockHandlers, unhandledFrameHandler } from '@/testing/api';
+@@ -161,9 +161,7 @@ const preview: Preview = {
+ 
+       useEffect(() => {
+         async function loadLocaleData() {
+-          const { default: localeFile } = (await import(
+-            `@/mastodon/locales/${currentLocale}.json`
+-          )) as { default: LocaleData['messages'] };
++          const localeFile = await loadLocaleMessages(currentLocale);
+           setMessages((prevLocales) => ({
+             ...prevLocales,
+             [currentLocale]: localeFile,
+diff --git a/app/javascript/mastodon/locales/index.ts b/app/javascript/mastodon/locales/index.ts
+index 81b16de..c9f057c 100644
+--- a/app/javascript/mastodon/locales/index.ts
++++ b/app/javascript/mastodon/locales/index.ts
+@@ -1,6 +1,6 @@
+ export type { LocaleData } from './global_locale';
+ export { setLocale, getLocale, isLocaleLoaded } from './global_locale';
+-export { loadLocale } from './load_locale';
++export { loadLocale, loadLocaleMessages } from './load_locale';
+ 
+ export { IntlProvider } from './intl_provider';
+ 
+diff --git a/app/javascript/mastodon/locales/load_locale.test.ts b/app/javascript/mastodon/locales/load_locale.test.ts
+new file mode 100644
+index 0000000..4a9c776
+--- /dev/null
++++ b/app/javascript/mastodon/locales/load_locale.test.ts
+@@ -0,0 +1,100 @@
++import { loadLocaleMessages } from './load_locale';
++
++type LocaleFileMap = NonNullable<Parameters<typeof loadLocaleMessages>[1]>;
++
++function localeFile(messages: Record<string, string>) {
++  return () => Promise.resolve({ default: messages });
++}
++
++describe('loadLocaleMessages', () => {
++  test('merges multiple custom English files in path order', async () => {
++    const upstreamLocales: LocaleFileMap = {
++      './en.json': localeFile({
++        'compose_form.placeholder': 'What is on your mind?',
++        'navigation_bar.home': 'Home',
++      }),
++    };
++    const customLocales: LocaleFileMap = {
++      './custom/branch-b/en.json': localeFile({
++        'compose_form.placeholder': 'Custom placeholder from branch B',
++        'navigation_bar.home': 'Custom home',
++      }),
++      './custom/branch-a/en.json': localeFile({
++        'compose_form.placeholder': 'Custom placeholder',
++      }),
++    };
++
++    await expect(
++      loadLocaleMessages('en', upstreamLocales, customLocales),
++    ).resolves.toEqual({
++      'compose_form.placeholder': 'Custom placeholder from branch B',
++      'navigation_bar.home': 'Custom home',
++    });
++  });
++
++  test('prioritizes locale-specific custom messages over custom English messages', async () => {
++    const upstreamLocales: LocaleFileMap = {
++      './ko.json': localeFile({
++        'navigation_bar.home': '홈',
++        'navigation_bar.profile': '프로필',
++      }),
++    };
++    const customLocales: LocaleFileMap = {
++      './custom/branch-a/en.json': localeFile({
++        'navigation_bar.home': 'Custom home',
++        'navigation_bar.profile': 'Custom profile',
++      }),
++      './custom/branch-a/ko.json': localeFile({
++        'navigation_bar.home': '커스텀 홈',
++      }),
++    };
++
++    await expect(
++      loadLocaleMessages('ko', upstreamLocales, customLocales),
++    ).resolves.toEqual({
++      'navigation_bar.home': '커스텀 홈',
++      'navigation_bar.profile': 'Custom profile',
++    });
++  });
++
++  test('falls back to English without applying unsupported custom locale files', async () => {
++    const upstreamLocales: LocaleFileMap = {
++      './en.json': localeFile({
++        'navigation_bar.home': 'Home',
++      }),
++    };
++    const customLocales: LocaleFileMap = {
++      './custom/feature/en.json': localeFile({
++        'navigation_bar.home': 'Custom home',
++      }),
++      './custom/feature/zz.json': localeFile({
++        'navigation_bar.home': 'Unsupported custom home',
++      }),
++    };
++
++    await expect(
++      loadLocaleMessages('zz', upstreamLocales, customLocales),
++    ).resolves.toEqual({
++      'navigation_bar.home': 'Custom home',
++    });
++  });
++
++  test('throws when the fallback English locale loader is missing', async () => {
++    await expect(loadLocaleMessages('zz', {}, {})).rejects.toThrow(
++      'Could not load the locale JSON file',
++    );
++  });
++
++  test('throws when a discovered custom locale loader is missing', async () => {
++    const upstreamLocales: LocaleFileMap = {
++      './en.json': localeFile({}),
++    };
++    const customLocales: LocaleFileMap = {
++      './custom/feature/en.json': undefined,
++    };
++
++    await expect(
++      loadLocaleMessages('en', upstreamLocales, customLocales),
++    ).rejects.toThrow('Could not load the custom locale JSON file');
++  });
++});
+diff --git a/app/javascript/mastodon/locales/load_locale.ts b/app/javascript/mastodon/locales/load_locale.ts
+index 94c7db1..3d62fec 100644
+--- a/app/javascript/mastodon/locales/load_locale.ts
++++ b/app/javascript/mastodon/locales/load_locale.ts
+@@ -8,6 +8,66 @@ const localeLoadingSemaphore = new Semaphore(1);
+ const localeFiles = import.meta.glob<{ default: LocaleData['messages'] }>([
+   './*.json',
+ ]);
++const customLocaleFiles = import.meta.glob<{
++  default: LocaleData['messages'];
++}>(['./custom/**/*.json']);
++
++type LocaleFile = () => Promise<{ default: LocaleData['messages'] }>;
++type LocaleFileMap = Record<string, LocaleFile | undefined>;
++
++const localePath = (locale: string) => `./${locale}.json`;
++
++export async function loadLocaleMessages(
++  locale: string,
++  locales: LocaleFileMap = localeFiles,
++  customLocales: LocaleFileMap = customLocaleFiles,
++) {
++  const resolvedLocale = Object.hasOwn(locales, localePath(locale))
++    ? locale
++    : 'en';
++  const localeFile = locales[localePath(resolvedLocale)];
++
++  if (!localeFile) throw new Error('Could not load the locale JSON file');
++
++  const { default: upstreamLocaleData } = await localeFile();
++  const customEnglishLocaleData = await loadCustomLocaleMessages(
++    'en',
++    customLocales,
++  );
++  const customLocaleData =
++    resolvedLocale === 'en'
++      ? {}
++      : await loadCustomLocaleMessages(resolvedLocale, customLocales);
++
++  return {
++    ...upstreamLocaleData,
++    ...customEnglishLocaleData,
++    ...customLocaleData,
++  };
++}
++
++async function loadCustomLocaleMessages(
++  locale: string,
++  customLocales: LocaleFileMap,
++) {
++  const customLocalePaths = Object.keys(customLocales)
++    .filter((path) => path.endsWith(`/${locale}.json`))
++    .sort();
++  const customLocaleData = await Promise.all(
++    customLocalePaths.map(async (path) => {
++      const customLocaleFile = customLocales[path];
++
++      if (!customLocaleFile)
++        throw new Error('Could not load the custom locale JSON file');
++
++      const { default: localeData } = await customLocaleFile();
++
++      return localeData;
++    }),
++  );
++
++  return Object.assign({}, ...customLocaleData) as LocaleData['messages'];
++}
+ 
+ export async function loadLocale() {
+   // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- we want to match empty strings
+@@ -21,14 +81,7 @@ export async function loadLocale() {
+     // if the locale is already set, then do nothing
+     if (isLocaleLoaded()) return;
+ 
+-    // If there is no locale file, then fallback to english
+-    const localeFile = Object.hasOwn(localeFiles, `./${locale}.json`)
+-      ? localeFiles[`./${locale}.json`]
+-      : localeFiles['./en.json'];
+-
+-    if (!localeFile) throw new Error('Could not load the locale JSON file');
+-
+-    const { default: localeData } = await localeFile();
++    const localeData = await loadLocaleMessages(locale);
+ 
+     setLocale({ messages: localeData, locale });
+   });
+diff --git a/app/javascript/mastodon/locales/service_worker_locale.test.ts b/app/javascript/mastodon/locales/service_worker_locale.test.ts
+new file mode 100644
+index 0000000..1819dc2
+--- /dev/null
++++ b/app/javascript/mastodon/locales/service_worker_locale.test.ts
+@@ -0,0 +1,87 @@
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++
++import { loadServiceWorkerLocales } from '../../../../config/vite/plugin-sw-locales.mjs';
++
++describe('loadServiceWorkerLocales', () => {
++  let rootPath: string;
++  let localesPath: string;
++  let customLocalesPath: string;
++
++  beforeEach(() => {
++    rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'mastodon-sw-locales-'));
++    localesPath = path.join(rootPath, 'locales');
++    customLocalesPath = path.join(localesPath, 'custom');
++    fs.mkdirSync(customLocalesPath, { recursive: true });
++  });
++
++  afterEach(() => {
++    fs.rmSync(rootPath, { recursive: true });
++  });
++
++  test('merges custom messages in path order before filtering keys', () => {
++    fs.writeFileSync(
++      path.join(localesPath, 'en.json'),
++      JSON.stringify({
++        'notification.follow': '{name} followed you',
++        'notification.mentioned_you': '{name} mentioned you',
++        ignored: 'Ignored upstream',
++      }),
++    );
++    fs.mkdirSync(path.join(customLocalesPath, 'branch-a'), { recursive: true });
++    fs.mkdirSync(path.join(customLocalesPath, 'branch-b', 'nested'), {
++      recursive: true,
++    });
++    fs.writeFileSync(
++      path.join(customLocalesPath, 'branch-a', 'en.json'),
++      JSON.stringify({
++        'notification.follow': 'Custom follow',
++        'notification.mentioned_you': 'Custom mention',
++        ignored: 'Ignored custom',
++      }),
++    );
++    fs.writeFileSync(
++      path.join(customLocalesPath, 'branch-b', 'nested', 'en.json'),
++      JSON.stringify({
++        'notification.follow': 'Custom follow from branch B',
++      }),
++    );
++
++    expect(loadServiceWorkerLocales(localesPath, customLocalesPath)).toEqual({
++      en: {
++        'notification.follow': 'Custom follow from branch B',
++        'notification.mention': 'Custom mention',
++      },
++    });
++  });
++
++  test('uses upstream, custom English, then locale-specific custom precedence', () => {
++    fs.writeFileSync(
++      path.join(localesPath, 'en.json'),
++      JSON.stringify({ 'notification.follow': '{name} followed you' }),
++    );
++    fs.writeFileSync(
++      path.join(localesPath, 'ko.json'),
++      JSON.stringify({ 'notification.follow': '{name} 님이 팔로우했습니다' }),
++    );
++    fs.mkdirSync(path.join(customLocalesPath, 'feature'), { recursive: true });
++    fs.writeFileSync(
++      path.join(customLocalesPath, 'feature', 'en.json'),
++      JSON.stringify({ 'notification.follow': 'Custom follow' }),
++    );
++    fs.writeFileSync(
++      path.join(customLocalesPath, 'feature', 'ko.json'),
++      JSON.stringify({ 'notification.follow': '커스텀 팔로우' }),
++    );
++    fs.writeFileSync(
++      path.join(customLocalesPath, 'feature', 'zz.json'),
++      JSON.stringify({ 'notification.follow': 'Unsupported follow' }),
++    );
++
++    expect(loadServiceWorkerLocales(localesPath, customLocalesPath)).toEqual({
++      en: { 'notification.follow': 'Custom follow' },
++      ko: { 'notification.follow': '커스텀 팔로우' },
++    });
++  });
++});
+diff --git a/config/initializers/i18n.rb b/config/initializers/i18n.rb
+index b8621f9..f75fcb7 100644
+--- a/config/initializers/i18n.rb
++++ b/config/initializers/i18n.rb
+@@ -1,6 +1,95 @@
+ # frozen_string_literal: true
+ 
++module Mastodon::CustomLocaleOverrides
++  CUSTOM_LOCALE_PATTERN = 'config/locales/custom/**/*.{rb,yml}' unless const_defined?(:CUSTOM_LOCALE_PATTERN)
++
++  module BackendExtension
++    def load_translations(*filenames)
++      super.tap do
++        Mastodon::CustomLocaleOverrides.apply_non_english_overrides!(self) if filenames.empty?
++      end
++    end
++  end
++
++  class << self
++    def paths
++      Rails.root.glob(CUSTOM_LOCALE_PATTERN).sort.map(&:to_s)
++    end
++
++    def install!(backend)
++      backend.singleton_class.prepend(BackendExtension) unless backend.singleton_class.ancestors.include?(BackendExtension)
++    end
++
++    def apply_non_english_overrides!(backend)
++      overrides = overrides_by_locale
++      english_overrides = overrides.fetch(:en, {})
++      translations = backend.translations
++
++      I18n.available_locales.each do |locale|
++        locale = locale.to_sym
++        next if locale == :en || !translations.key?(locale)
++
++        english_overrides.each { |key, value| set_key!(translations[locale], key, value) }
++        overrides.fetch(locale, {}).each { |key, value| set_key!(translations[locale], key, value) }
++      end
++    end
++
++    private
++
++    def overrides_by_locale
++      paths.each_with_object(Hash.new { |hash, locale| hash[locale] = {} }) do |path, overrides|
++        load_locale_file(path).each do |locale, locale_translations|
++          flatten_translations(locale_translations).each do |key, value|
++            overrides[locale.to_sym][key] = value
++          end
++        end
++      end
++    end
++
++    def load_locale_file(path)
++      backend = I18n::Backend::Simple.new
++      backend.load_translations(path)
++      backend.translations
++    end
++
++    def flatten_translations(translations, prefix = [])
++      translations.flat_map do |key, value|
++        key_path = prefix + [key.to_sym]
++
++        value.is_a?(Hash) ? flatten_translations(value, key_path) : [[key_path, value]]
++      end
++    end
++
++    def set_key!(translations, key, value)
++      current = translations
++
++      key[0...-1].each do |segment|
++        current[segment] = current[segment].is_a?(Hash) ? current[segment].dup : {}
++        current = current[segment]
++      end
++
++      current[key.last] = value
++    end
++  end
++end
++
+ Rails.application.configure do
++  custom_locale_paths = -> { Mastodon::CustomLocaleOverrides.paths }
++
++  # Rails auto-discovers files under config/locales. Move custom locale files to
++  # the end so they always override upstream-provided translations.
++  paths = custom_locale_paths.call
++  config.i18n.load_path = (config.i18n.load_path - paths) + paths
++  Mastodon::CustomLocaleOverrides.install!(I18n.backend)
++
++  config.after_initialize do
++    paths = custom_locale_paths.call
++
++    config.i18n.load_path = (config.i18n.load_path - paths) + paths
++    I18n.load_path = (I18n.load_path - paths) + paths
++    Mastodon::CustomLocaleOverrides.install!(I18n.backend)
++  end
++
+   config.i18n.available_locales = [
+     :af,
+     :an,
+diff --git a/config/vite/plugin-sw-locales.mts b/config/vite/plugin-sw-locales.mts
+index e3542e8..e8fe3fa 100644
+--- a/config/vite/plugin-sw-locales.mts
++++ b/config/vite/plugin-sw-locales.mts
+@@ -59,44 +59,84 @@ export function MastodonServiceWorkerLocales(): Plugin {
+     },
+     load(id) {
+       if (id === resolvedVirtualModuleId) {
+-        const filteredLocales: Record<string, Record<string, string>> = {};
+         const localesPath = path.resolve(config.root, 'mastodon/locales');
++        const customLocalesPath = path.resolve(localesPath, 'custom');
++        const filteredLocales = loadServiceWorkerLocales(
++          localesPath,
++          customLocalesPath,
++        );
+ 
+-        const filenames = fs.readdirSync(localesPath);
++        return `const locales = ${JSON.stringify(filteredLocales)}; \n export default locales;`;
++      }
++
++      return undefined;
++    },
++  };
++}
+ 
+-        filenames
+-          .filter((filename) => /[a-zA-Z-]+\.json$/.exec(filename))
+-          .forEach((filename) => {
+-            const content = fs.readFileSync(
+-              path.resolve(localesPath, filename),
+-              'utf-8',
+-            );
+-            const full = JSON.parse(content) as Record<string, string>;
+-            const locale = filename.split('.')[0];
++export function loadServiceWorkerLocales(
++  localesPath: string,
++  customLocalesPath: string,
++) {
++  const filteredLocales: Record<string, Record<string, string>> = {};
++  const filenames = fs
++    .readdirSync(localesPath)
++    .filter((filename) => /^[a-zA-Z-]+\.json$/.test(filename))
++    .sort();
++  const customEnglishLocaleData = readCustomLocaleFiles(
++    customLocalesPath,
++    'en.json',
++  );
++
++  filenames.forEach((filename) => {
++    const full = {
++      ...readLocaleFile(path.resolve(localesPath, filename)),
++      ...(filename === 'en.json' ? {} : customEnglishLocaleData),
++      ...readCustomLocaleFiles(customLocalesPath, filename),
++    };
++    const locale = filename.slice(0, -'.json'.length);
++    const filteredLocale: Record<string, string> = {};
++
++    Object.entries(full).forEach(([key, value]) => {
++      if (KEEP_KEYS.includes(key)) {
++        filteredLocale[key] = value;
++      }
++    });
+ 
+-            if (!locale)
+-              throw new Error('Could not parse locale from filename');
++    Object.entries(CUSTOM_TRANSLATIONS).forEach(([key, value]) => {
++      const translation = full[value];
++      if (translation) filteredLocale[key] = translation;
++    });
+ 
+-            const filteredLocale: Record<string, string> = {};
++    filteredLocales[locale] = filteredLocale;
++  });
+ 
+-            Object.entries(full).forEach(([key, value]) => {
+-              if (KEEP_KEYS.includes(key)) {
+-                filteredLocale[key] = value;
+-              }
+-            });
++  return filteredLocales;
++}
+ 
+-            Object.entries(CUSTOM_TRANSLATIONS).forEach(([key, value]) => {
+-              const translation = full[value];
+-              if (translation) filteredLocale[key] = translation;
+-            });
++function readLocaleFile(localePath: string) {
++  const content = fs.readFileSync(localePath, 'utf-8');
++  return JSON.parse(content) as Record<string, string>;
++}
+ 
+-            filteredLocales[locale] = filteredLocale;
+-          });
++function readCustomLocaleFiles(customLocalesPath: string, filename: string) {
++  return findCustomLocaleFiles(customLocalesPath, filename).reduce<
++    Record<string, string>
++  >(
++    (messages, localePath) => ({
++      ...messages,
++      ...readLocaleFile(localePath),
++    }),
++    {},
++  );
++}
+ 
+-        return `const locales = ${JSON.stringify(filteredLocales)}; \n export default locales;`;
+-      }
++function findCustomLocaleFiles(customLocalesPath: string, filename: string) {
++  if (!fs.existsSync(customLocalesPath)) return [];
+ 
+-      return undefined;
+-    },
+-  };
++  return fs
++    .readdirSync(customLocalesPath, { recursive: true, withFileTypes: true })
++    .filter((entry) => entry.isFile() && entry.name === filename)
++    .map((entry) => path.resolve(entry.parentPath, entry.name))
++    .sort();
+ }
+diff --git a/spec/locales/custom_locale_spec.rb b/spec/locales/custom_locale_spec.rb
+new file mode 100644
+index 0000000..d652fa4
+--- /dev/null
++++ b/spec/locales/custom_locale_spec.rb
+@@ -0,0 +1,111 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'Custom locale overrides' do # rubocop:disable RSpec/DescribeClass
++  let(:custom_locale_root) { Rails.root.join('config', 'locales', 'custom') }
++  let(:spec_locale_dir) { custom_locale_root.join('custom_locale_spec') }
++  let(:custom_en_locale_file) { spec_locale_dir.join('branch-a.yml') }
++  let(:custom_later_en_locale_file) { spec_locale_dir.join('branch-b.rb') }
++  let(:custom_ko_locale_file) { spec_locale_dir.join('ko.yml') }
++  let(:custom_unsupported_locale_file) { spec_locale_dir.join('zz.yml') }
++
++  around do |example|
++    original_config_load_path = Rails.application.config.i18n.load_path.dup
++    original_i18n_load_path = I18n.load_path.dup
++    original_available_locales = Rails.application.config.i18n.available_locales.dup
++    original_default_locale = Rails.application.config.i18n.default_locale
++
++    FileUtils.mkdir_p(spec_locale_dir)
++    custom_en_locale_file.write(<<~YAML)
++      en:
++        admin:
++          custom_emojis:
++            copy: Custom emoji copy
++        auth:
++          login: Custom login
++    YAML
++    custom_later_en_locale_file.write(<<~RUBY)
++      {
++        en: {
++          auth: {
++            login: 'Custom login from Ruby'
++          }
++        }
++      }
++    RUBY
++    custom_ko_locale_file.write(<<~YAML)
++      ko:
++        admin:
++          custom_emojis:
++            copy: Custom Korean emoji copy
++    YAML
++    custom_unsupported_locale_file.write(<<~YAML)
++      zz:
++        auth:
++          login: Unsupported custom login
++    YAML
++
++    Rails.application.config.i18n.load_path.unshift(*Mastodon::CustomLocaleOverrides.paths)
++
++    load Rails.root.join('config', 'initializers', 'i18n.rb')
++    I18n.load_path = Rails.application.config.i18n.load_path
++    I18n.backend.reload!
++
++    example.run
++  ensure
++    FileUtils.rm_rf(spec_locale_dir)
++
++    Rails.application.config.i18n.load_path = original_config_load_path
++    I18n.load_path = original_i18n_load_path
++    Rails.application.config.i18n.available_locales = original_available_locales
++    I18n.available_locales = original_available_locales
++    Rails.application.config.i18n.default_locale = original_default_locale
++    I18n.default_locale = original_default_locale
++    I18n.backend.reload!
++  end
++
++  it 'discovers nested YAML and Ruby custom locale files in path order' do
++    expected_paths = [
++      custom_en_locale_file.to_s,
++      custom_later_en_locale_file.to_s,
++      custom_ko_locale_file.to_s,
++      custom_unsupported_locale_file.to_s,
++    ]
++
++    expect(Mastodon::CustomLocaleOverrides.paths).to eq(expected_paths)
++  end
++
++  it 'loads custom locale files after upstream locale files' do
++    custom_paths = Mastodon::CustomLocaleOverrides.paths
++
++    expect(I18n.load_path.last(custom_paths.size)).to eq(custom_paths)
++  end
++
++  it 'installs the backend extension only once' do
++    Mastodon::CustomLocaleOverrides.install!(I18n.backend)
++    Mastodon::CustomLocaleOverrides.install!(I18n.backend)
++
++    expect(I18n.backend.singleton_class.ancestors.count(Mastodon::CustomLocaleOverrides::BackendExtension)).to eq(1)
++  end
++
++  it 'lets later custom files override earlier custom files' do
++    expect(I18n.t('auth.login', locale: :en)).to eq('Custom login from Ruby')
++  end
++
++  it 'applies custom English keys over non-English upstream keys' do
++    expect(I18n.t('admin.custom_emojis.copy', locale: :de)).to eq('Custom emoji copy')
++  end
++
++  it 'prioritizes locale-specific custom keys over custom English keys' do
++    expect(I18n.t('admin.custom_emojis.copy', locale: :ko)).to eq('Custom Korean emoji copy')
++  end
++
++  it 'does not depend on I18n fallbacks for custom English keys' do
++    expect(I18n.t('admin.custom_emojis.copy', locale: :ja, fallback: false, default: 'Copy')).to eq('Custom emoji copy')
++  end
++
++  it 'does not add unsupported custom locale codes to available locales' do
++    expect(I18n.available_locales).to_not include(:zz)
++  end
++end
+diff --git a/vite.config.mts b/vite.config.mts
+index 218042a..710a748 100644
+--- a/vite.config.mts
++++ b/vite.config.mts
+@@ -142,7 +142,11 @@ export const config: UserConfigFnPromise = async ({ mode, command }) => {
+             if (!facadeModuleId) {
+               return '[name]-[hash].js';
+             }
+-            if (/mastodon\/locales\/[a-zA-Z\-]+\.json/.exec(facadeModuleId)) {
++            if (
++              /mastodon\/locales\/(?:custom\/(?:[^/]+\/)*)?[a-zA-Z-]+\.json$/.test(
++                facadeModuleId,
++              )
++            ) {
+               // put all locale files in `intl/`
+               return 'intl/[name]-[hash].js';
+             } else if (/node_modules\/@formatjs\//.exec(facadeModuleId)) {

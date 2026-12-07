@@ -1,0 +1,2614 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Fri, 4 Dec 2026 09:54:45 +0900
+Subject: [PATCH 1/2] Add server support for status reactions
+
+https://github.com/TheEssem/mastodon/commit/0b167295aff6d53aac21600506e4c72e633bdab2
+
+Co-authored-by: fef <owo@fef.moe>
+Co-authored-by: Jeremy Kescher <jeremy@kescher.at>
+Co-authored-by: neatchee <neatchee@gmail.com>
+Co-authored-by: Plastikmensch <plastikmensch@users.noreply.github.com>
+Co-authored-by: Essem <smswessem@gmail.com>
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/api/v1/statuses/reactions_controller.rb b/app/controllers/api/v1/statuses/reactions_controller.rb
+new file mode 100644
+index 0000000..75c885f
+--- /dev/null
++++ b/app/controllers/api/v1/statuses/reactions_controller.rb
+@@ -0,0 +1,115 @@
++# frozen_string_literal: true
++
++class Api::V1::Statuses::ReactionsController < Api::V1::Statuses::BaseController
++  REACTIONS_LIMIT = 30
++
++  before_action -> { doorkeeper_authorize! :write, :'write:favourites' }, only: [:create, :destroy]
++  before_action -> { authorize_if_got_token! :read, :'read:accounts' }, only: [:index]
++  before_action :require_user!, only: [:create, :destroy]
++  before_action :set_reactions, only: [:index]
++  skip_before_action :set_status, only: [:destroy]
++  after_action :insert_pagination_headers, only: [:index]
++
++  def index
++    cache_if_unauthenticated!
++    render json: @reactions, each_serializer: REST::StatusReactionSerializer, include_account: true, exclude_count: true
++  end
++
++  def create
++    ReactService.new.call(current_account, @status, Emoji.normalize(params[:id].to_s))
++    render json: @status, serializer: REST::StatusSerializer
++  end
++
++  def destroy
++    emoji = Emoji.normalize(params[:id].to_s)
++    name, domain = split_emoji_param(emoji)
++    requested_status = Status.find(params[:status_id])
++    proper_status = requested_status.reblog || requested_status
++    react = current_account.status_reactions.left_outer_joins(:custom_emoji).find_by(status_id: proper_status.id, name: name, custom_emojis: { domain: domain })
++
++    if react
++      @status = react.status
++      count = [@status.reactions_count - 1, 0].max
++      reactions = select_reactions.where.not(id: react.id)
++      UnreactWorker.perform_async(current_account.id, @status.id, emoji, react.id)
++    else
++      @status = proper_status
++      count = @status.reactions_count
++      reactions = select_reactions
++      authorize @status, :show?
++    end
++
++    reactions = reactions.group(:status_id, :name, :custom_emoji_id).order(Arel.sql('MIN(created_at)').asc).to_a
++    relationships = StatusRelationshipsPresenter.new([@status], current_account.id, reactions_map: { @status.id => reactions }, attributes_map: { @status.id => { reactions_count: count } })
++
++    render json: @status, serializer: REST::StatusSerializer, relationships: relationships
++  rescue ActiveRecord::RecordNotFound, Mastodon::NotPermittedError
++    not_found
++  end
++
++  private
++
++  def select_reactions
++    StatusReaction.select(
++      [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count', 'FALSE AS me']
++    ).where(status_id: @status.id)
++  end
++
++  def set_reactions
++    @reactions = ordered_reactions.select(
++      [:id, :account_id, :name, :custom_emoji_id].tap do |values|
++        values << StatusReaction.value_for_reaction_me_column(current_account&.id)
++      end
++    ).to_a_paginated_by_id(
++      limit_param(REACTIONS_LIMIT),
++      params_slice(:max_id, :since_id, :min_id)
++    )
++  end
++
++  def ordered_reactions
++    filtered_reactions.group(:status_id, :id, :account_id, :name, :custom_emoji_id)
++  end
++
++  def filtered_reactions
++    status = @status.proper
++    authorize status, :show?
++    scope = StatusReaction.where(status: status).joins(:account).merge(Account.without_suspended)
++    scope = scope.where.not(account_id: current_account.excluded_from_timeline_account_ids) if current_account
++    return scope if params[:emoji].blank?
++
++    emoji, domain = split_emoji_param(Emoji.normalize(params[:emoji].to_s))
++    scope.left_outer_joins(:custom_emoji).where(name: emoji, custom_emojis: { domain: domain })
++  end
++
++  def split_emoji_param(emoji)
++    emoji.to_s.split('@', 2)
++  end
++
++  def insert_pagination_headers
++    set_pagination_headers(next_path, prev_path)
++  end
++
++  def next_path
++    api_v1_status_reactions_url pagination_params(max_id: pagination_max_id) if records_continue?
++  end
++
++  def prev_path
++    api_v1_status_reactions_url pagination_params(since_id: pagination_since_id) unless @reactions.empty?
++  end
++
++  def pagination_max_id
++    @reactions.last.id
++  end
++
++  def pagination_since_id
++    @reactions.first.id
++  end
++
++  def records_continue?
++    @reactions.size == limit_param(REACTIONS_LIMIT)
++  end
++
++  def pagination_params(core_params)
++    params_slice(:limit, :emoji).merge(core_params)
++  end
++end
+diff --git a/app/controllers/unsubscriptions_controller.rb b/app/controllers/unsubscriptions_controller.rb
+index 38a71b0..4e58337 100644
+--- a/app/controllers/unsubscriptions_controller.rb
++++ b/app/controllers/unsubscriptions_controller.rb
+@@ -51,7 +51,7 @@ class UnsubscriptionsController < ApplicationController
+ 
+   def email_type_from_param
+     case params[:type]
+-    when 'follow', 'reblog', 'favourite', 'mention', 'follow_request'
++    when 'follow', 'reblog', 'reaction', 'favourite', 'mention', 'follow_request'
+       params[:type]
+     end
+   end
+diff --git a/app/helpers/context_helper.rb b/app/helpers/context_helper.rb
+index 6c0a867..c09e4ca 100644
+--- a/app/helpers/context_helper.rb
++++ b/app/helpers/context_helper.rb
+@@ -15,6 +15,7 @@ module ContextHelper
+     moved_to: { 'movedTo' => { '@id' => 'as:movedTo', '@type' => '@id' } },
+     also_known_as: { 'alsoKnownAs' => { '@id' => 'as:alsoKnownAs', '@type' => '@id' } },
+     emoji: { 'toot' => 'http://joinmastodon.org/ns#', 'Emoji' => 'toot:Emoji' },
++    emoji_react: { 'litepub' => 'http://litepub.social/ns#', 'EmojiReact' => 'litepub:EmojiReact' },
+     featured: { 'toot' => 'http://joinmastodon.org/ns#', 'featured' => { '@id' => 'toot:featured', '@type' => '@id' }, 'featuredTags' => { '@id' => 'toot:featuredTags', '@type' => '@id' } },
+     property_value: { 'schema' => 'http://schema.org#', 'PropertyValue' => 'schema:PropertyValue', 'value' => 'schema:value' },
+     atom_uri: { 'ostatus' => 'http://ostatus.org#', 'atomUri' => 'ostatus:atomUri' },
+diff --git a/app/javascript/images/mailer-new/heading/reaction.png b/app/javascript/images/mailer-new/heading/reaction.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cfb73c69ec3e468da17af6ec50a3d6d537aa98a
+GIT binary patch
+literal 5759
+zcmeHKdpOkD8~;v-T+%)1HjOU2jJdnal0-3WBy6?pGMDdnn3zj5gCRw_(}nI)SWzNu
+zBvOg4x-Hdqm$a!>OZ229weRoDkm~vE^ZcHk=ePg$b<X!(-uL~S_k7NK-tk@U?d5J}
+zY-x;Pm>JK*%?Gs#Z8g$E@0Zi{qfk>zEaHiIyeXIw8X!%QK1R~&pi26z--o1!X|2|v
+zItcZ(I@)SUGSIafP=91ke;evs_vmPC7^FU!8EW^S%0&GksLe%HvbKAz3e?v=M!LVS
+zz8E$djXt*SJWp>j(}qE}Vc8>lI+M+1Fu4qSGK0fqIdB<vXnj(~Cy%s9)ap%Fk$=l1
+zuCCrZS68w^DHlt^2n^Hg*`Dm=F>}7fn)IdA1n*VMbs=R*oSQxaHxeuK`wIImHhYlH
+zu3EZ%>GmDxGkyqZ3ck2FL{d=l3&$vaIXPuyN`gN{Hfrd$$_%-Kd8<R~g^rVkjdQ&0
+z_8yhc^D{@Atlj3u%vPUh$W9IH`!c88ch~yaR!0uid^dhc{icM#_k}U%Q}(UQ!fr%Y
+z*~A|)o+}$-65kOQS5aU|-b=EIpzQAR%%#bHV~{~`?zF@-(syH04ID7*-4k!6ED9?1
+zOqvvzA@J{8z20(Uyq!Vnu`Pk=zF|#27w;Ihy1(fFahgG<b;!2rE&Hmif1EaClyFtQ
+zlD3Y8ALh>qX{^rNM|U4Hxa7I}d(x?*@avC7C0_LdjyNBG(KSHbTp4*c{M4qOI=U<z
+z=P4wd_npRbm&F~ZtBqgV@G$;W-kSX_r_b58I}P&-$e%N2hSz~dEkj~>O~+OgJn@&k
+zUh4H?Tt&a+&^yj?k4)b#^lyG}chCKF`SZ>XSj-w_ZXPkO6a}9~;<re>$a5}NB$wI<
+zaJi7M(MYu+hGCA*8iha<N~p;~B3L4GqO=}AMIlRYC(1&OC*4!wN`y!}qLqYiw3nYK
+zI#lF<Q=F$8J8HNHKuV|uWQ{aTrs8UxC^}p&>T9QI6tYf59qL3`gaXJ_t|Z888@3Id
+zI!hyoU{a<VlO2_~nCs&<y9WY|oG2k`wSr5dMMg&2M6zt;%3vD9!NGw>XVREVD$<~;
+zqGW1;hALB8X(75X+z6FODN(2;av52RDG<uT)lL)&l9NCBCslZQ_QK0lJuDzTXc~cn
+z#;~E&q*B`F7Ap0u2n5pO&_7zJ{Gt>D&4*CQ!<8apRs<naTYV0Ji+b%9;mR=Gc5o4m
+z2qUCORfSe%e6ghVs`XlEDF~KG6*?<K_7|FJiTD#)U-+h#=(h8@BgniL_Y3Whd)Fx=
+zEl*Fbn_LvGb&u!fMA5F##pNOi&ee6r92QF~Am~)wPQa$J?HNL<J>g(ab-)GoEV0m*
+zF2qHjLGffNwLm5!v``4#MuKoSVmk*WA!Ji+g&Z-JEo3-Q1q@q+!xq{yMJ$nsBNTrI
+zF;6K$Q7H)f+$${<j-Z$Vwt#`N?5Hf9%|cKdd#V5@*i;Tqx3k3=OeRyz(m~-O?rgbI
+zDnQ36kqUwdnnD(=6KDzNx_I-PC`=prry1`sfm)0VoG5c8vT)5OfuBT5_^Jh3HW_v-
+zHiu*9V9VjyvYGbX3+eC{5K0w_L@lN+Y3j_i$HGOMLBtBQaf$$R^Jp(zS0y1(%awj|
+zd6*NWH{JG%J<)Z-1!{qtKusXf-URITF#%KQwp@C*`&u|pIW7@L{V#3p<smyFeRSj=
+z5*1oMN;lPgqkM@a-J|Ydm_&D#$YkB6;0i?DTTlri2wdkU!s-@@LIkp40%eb$aQ!$h
+z`G-&th?qjQoh^sTVhB(u*yA`=NJpU{5)mvhOJvUxak`_a7hNS6t0M(U!X+5-h`2)G
+zsrzXnTk8&L@|V6uh7j6QK!i~lOe({^hcG6mhcH^thH2WI@o~qFwEyD7QK#@(l0kOe
+zb0~SCTuAFphCQ4ifB(&==PdrsCCKD&i+mNo-{|^A*H<y{Rm$I@>l<BP#lTl7e~YgF
+z8(qeqKBov7`Y$LFeJu4irI68wRzHQuk17lsHbGlSJfHDxXwp#4^PFYaWIAZ*q!Iai
+zE{;B$AA8UBn}tMtKJXQwPyjy!LP9_!0+Co-ghCJ!KoB6r0Y?Q*A`zi0xb}@iBGl1I
+zyWcocMmpVU-68@)Bp_J~QW?nPAV&)=fh9^%sz9X%bvQ&sKx8CnG!PX9(a{hS1Iv~{
+zY%IjaLEH*hxeC^-h4l%LkO+wzV8ce(xDhsOhNNUjPKGU8V9Qq6x(&8%hn>4%cM7DW
+zLTW1P*$aEqAT15jGvJp@$jpR&`(R%dWMxBkHss{M!Gmxx7jp9;FAokKg8Y2QFMxsq
+zC@h4-hoPtlN{+(OqflB3rDaft$}uP}hvUcL_z5_H%1NlGfK!!FiAohzRl(`gaOMo0
+zJqzc~!MXEr9+eAFT@4p6!lg@a<qBNA3N<xw?Hc_4JKVepw{F4h+i>?T+`9+&@5B8%
+zs6*ueJa_>0_0Z4&j~_#0BRqKm&z`~a=kV8G(A*3yE%4$6w6;Q98@zl8uU<iWJG_1k
+zZ{9#h2fTd?ot^OR9dvcU`}gqS1N{9rpeLmb`+$yltlG!R7aK5O0GaIV9mMDJW8*d_
+zC8cK+7XEtbR839I!-o%B4W@4!h*U|!@7>)p0&i4gV3>Y?o|}tbNPWw_&V_>)4l!(7
+zd)8q5l$(7rub2tvCXpNB69NLVP3{O2OZ@X@RhhYX58PSJoS9(hpF%#5@4C`4uf^PD
+zM6uUzCyqI{D`GFD?%Y}v)p0VaxY0OyOg0g4wAH72d2{YPpNhaC>#iqE*<#6wx_aGs
+zb)!4sb$#Hbbvcx&r4>6yC6-THS(lZx@|Un`k4X-rhF%FwDND8xZk3$09+gp4u6(|3
+z!eWa_^r0`duTn;3Z8I9TDhJo|b!{BkaB0Bh5iUxTaS_V+A5M&zkU6M+!yxIffT*hc
+z%!J|ZeVU&d{H0&$Zfxff+F<$C*`Q-g>${TUuTm!tYdbrmNpFF0{%G#gX-#9-QK+X&
+z{YUAgrb{sXd#6skLHV#H`QSPdcF#54D&x=17TB^suCKT$sz@y6#@#X79Mje|68rwl
+zh)$Ebje5I6cbKI`8;(y8zPeZLp||6=iv~;C<QV2c`Gr0iFn(||uaB?Uv96O_<LW1v
+zJLZ!_owv_f{8~5J#PMx^i>d9|OB$9Xj&I}8e^xwL8b8CMzh<bB-J&~uFnEW@t+3b<
+zeCWz=ywU3?_G@7A>+U6tHJIJ9@^AeeCvH`qw;x2h&v$OCe14Q;YI?7)RV_6r_C5D$
+zOZ@1{Rj)&9OlxI>n+=z<IDcI@-{Jk@O>3o7YQr>B)$CaP<@@WTK}8K0gN!yj8mlU%
+zmTRnozKhRssx_HAOm%^&cP7-tadGFNdFQMerUvkb*9MttM!vl@?5&BS#G-9tEn(tl
+z{u8b5iN1SE4I=tPCXi_NM?V_D&&oNlso_<0K*Mr=LdP@7z=46@s~-g$tc^=dA02X%
+zpOW>?B)_O?UuD?6*DqTpWxbZZ>_^j(`ddX+)@|zZvP<gbCUsphq%JSf&@k@!(>KXc
+z*!k0Sb@3!}Orx)R*X6*;{KPfpT~`e)XAc^izI?FN{;r!lYa8pHJ6|c|>ldueynOlE
+z-Ov>^w^@yG6&CINO-_wB%NkjEdb(HbtDV^&JjZxkT`=Z09<N?tm=<l}^8DJ0hWh4Z
+zErWB>Q?8#iJ?G@0z$r0>q~yZl2!k6BJ)by_&9AV17GvJD*|NC3-R8hbm&vp>{xh*Z
+z&MZ%J7*EM`evGy6o;uwo$<lo=mbBqSbWCw!>!s-zTr&4pb>2Lf!pGL<ETbO@!LY!#
+zI5)TY8xO-H;n%h1S1fPPHC2JsvNxyBSvHyGC{{Mda^-&-<aL@DUeZ)4=btty*OyD(
+z@&}y0nmT{noFVlaiuxb+F{&R|?z37ddpeUlZgJVslFg6)n7l@vzayx~Pbg&%-&H<h
+zQW8&nV0b^d;;40$N<8Ao<*K4v{tIu-ksr98Tc+Axbi6{bDq!aU|A#-=9J46q(n^K0
+myd6t|vzzM==TGzPGG91je|1=a-)od6Fy1ULw}P4c`2PUeBL%+z
+
+literal 0
+HcmV?d00001
+
+diff --git a/app/lib/activitypub/activity.rb b/app/lib/activitypub/activity.rb
+index b86d966..e59044c 100644
+--- a/app/lib/activitypub/activity.rb
++++ b/app/lib/activitypub/activity.rb
+@@ -39,6 +39,8 @@ class ActivityPub::Activity
+         ActivityPub::Activity::Follow
+       when 'Like'
+         ActivityPub::Activity::Like
++      when 'EmojiReact'
++        ActivityPub::Activity::EmojiReact
+       when 'Block'
+         ActivityPub::Activity::Block
+       when 'Update'
+@@ -189,4 +191,26 @@ class ActivityPub::Activity
+     Rails.logger.info("Rejected #{@json['type']} activity #{@json['id']} from #{@account.uri}#{@options[:relayed_through_actor] && "via #{@options[:relayed_through_actor].uri}"}")
+     nil
+   end
++
++  def process_emoji_tags(name, tags)
++    tag = as_array(tags).find { |item| item.is_a?(Hash) && item['type'] == 'Emoji' && item['name'] == ":#{name}:" }
++    return if tag.nil?
++
++    custom_emoji_parser = ActivityPub::Parser::CustomEmojiParser.new(tag)
++    return if custom_emoji_parser.shortcode.blank? || custom_emoji_parser.image_remote_url.blank? || name != custom_emoji_parser.shortcode
++
++    emoji = CustomEmoji.find_by(shortcode: custom_emoji_parser.shortcode, domain: @account.domain)
++    return emoji if emoji.present? && custom_emoji_parser.image_remote_url == emoji.image_remote_url && (custom_emoji_parser.updated_at.nil? || custom_emoji_parser.updated_at < emoji.updated_at)
++
++    begin
++      emoji ||= CustomEmoji.new(domain: @account.domain, shortcode: custom_emoji_parser.shortcode, uri: custom_emoji_parser.uri)
++      emoji.image_remote_url = custom_emoji_parser.image_remote_url
++      return unless emoji.save
++    rescue Seahorse::Client::NetworkingError => e
++      Rails.logger.warn "Error fetching emoji: #{e}"
++      return
++    end
++
++    emoji
++  end
+ end
+diff --git a/app/lib/activitypub/activity/emoji_react.rb b/app/lib/activitypub/activity/emoji_react.rb
+new file mode 100644
+index 0000000..559d1d2
+--- /dev/null
++++ b/app/lib/activitypub/activity/emoji_react.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++class ActivityPub::Activity::EmojiReact < ActivityPub::Activity
++  CUSTOM_EMOJI_REGEX = /^:[^:]+:$/
++
++  def perform
++    original_status = status_from_uri(object_uri)
++    name = @json['content']
++    custom_emoji = nil
++
++    return if original_status.nil? || name.nil? || delete_arrived_first?(@json['id'])
++
++    name = Emoji.normalize(name.dup)
++
++    if CUSTOM_EMOJI_REGEX.match?(name)
++      name.delete!(':')
++      custom_emoji = process_emoji_tags(name, @json['tag'])
++
++      return if custom_emoji.nil?
++    end
++
++    return if @account.reacted?(original_status, name, custom_emoji)
++
++    reaction = original_status.status_reactions.create!(account: @account, name: name, custom_emoji: custom_emoji)
++
++    LocalNotificationWorker.perform_async(original_status.account_id, reaction.id, 'StatusReaction', 'reaction') if original_status.account.local?
++  rescue ActiveRecord::RecordInvalid
++    nil
++  end
++end
+diff --git a/app/lib/activitypub/activity/like.rb b/app/lib/activitypub/activity/like.rb
+index aa1dc30..da7886e 100644
+--- a/app/lib/activitypub/activity/like.rb
++++ b/app/lib/activitypub/activity/like.rb
+@@ -1,14 +1,46 @@
+ # frozen_string_literal: true
+ 
+ class ActivityPub::Activity::Like < ActivityPub::Activity
++  CUSTOM_EMOJI_REGEX = /^:[^:]+:$/
++
+   def perform
+     original_status = status_from_uri(object_uri)
+ 
+-    return if original_status.nil? || !original_status.account.local? || delete_arrived_first?(@json['id']) || @account.favourited?(original_status)
++    return if original_status.nil? || delete_arrived_first?(@json['id'])
++
++    return if maybe_process_embedded_reaction(original_status)
++
++    return if !original_status.account.local? || @account.favourited?(original_status)
+ 
+     favourite = original_status.favourites.create!(account: @account)
+ 
+     LocalNotificationWorker.perform_async(original_status.account_id, favourite.id, 'Favourite', 'favourite')
+     Trends.statuses.register(original_status)
+   end
++
++  private
++
++  def maybe_process_embedded_reaction(original_status)
++    name = @json['content'] || @json['_misskey_reaction']
++    custom_emoji = nil
++
++    return false if name.nil?
++
++    name = Emoji.normalize(name.dup)
++
++    if CUSTOM_EMOJI_REGEX.match?(name)
++      name.delete!(':')
++      custom_emoji = process_emoji_tags(name, @json['tag'])
++
++      return true if custom_emoji.nil?
++    end
++
++    return true if @account.reacted?(original_status, name, custom_emoji)
++
++    reaction = original_status.status_reactions.create!(account: @account, name: name, custom_emoji: custom_emoji)
++    LocalNotificationWorker.perform_async(original_status.account_id, reaction.id, 'StatusReaction', 'reaction') if original_status.account.local?
++    true
++  rescue ActiveRecord::RecordInvalid
++    true
++  end
+ end
+diff --git a/app/lib/activitypub/activity/undo.rb b/app/lib/activitypub/activity/undo.rb
+index 9eff1b7..79a03ce 100644
+--- a/app/lib/activitypub/activity/undo.rb
++++ b/app/lib/activitypub/activity/undo.rb
+@@ -1,6 +1,8 @@
+ # frozen_string_literal: true
+ 
+ class ActivityPub::Activity::Undo < ActivityPub::Activity
++  CUSTOM_EMOJI_REGEX = /^:[^:]+:$/
++
+   def perform
+     case @object['type']
+     when 'Announce'
+@@ -11,6 +13,8 @@ class ActivityPub::Activity::Undo < ActivityPub::Activity
+       undo_follow
+     when 'Like'
+       undo_like
++    when 'EmojiReact'
++      undo_emoji_react
+     when 'Block'
+       undo_block
+     when nil
+@@ -103,11 +107,41 @@ class ActivityPub::Activity::Undo < ActivityPub::Activity
+   def undo_like
+     status = status_from_uri(target_uri)
+ 
+-    return if status.nil? || !status.account.local?
++    return if status.nil?
+ 
+-    if @account.favourited?(status)
++    if @object['content'].present? || @object['_misskey_reaction'].present?
++      undo_emoji_react
++    elsif @account.favourited?(status) && status.account.local?
+       favourite = status.favourites.where(account: @account).first
+       favourite&.destroy
++    else
++      return unless status.account.local?
++
++      delete_later!(object_uri)
++    end
++  end
++
++  def undo_emoji_react
++    name = @object['content'] || @object['_misskey_reaction']
++    custom_emoji = nil
++
++    return if name.nil?
++
++    name = Emoji.normalize(name.dup)
++
++    status = status_from_uri(target_uri)
++    return if status.nil?
++
++    if CUSTOM_EMOJI_REGEX.match?(name)
++      name.delete!(':')
++      custom_emoji = process_emoji_tags(name, @object['tag'])
++
++      return if custom_emoji.nil?
++    end
++
++    if @account.reacted?(status, name, custom_emoji)
++      reaction = status.status_reactions.find_by(account: @account, name: name, custom_emoji: custom_emoji)
++      reaction&.destroy
+     else
+       delete_later!(object_uri)
+     end
+diff --git a/app/lib/emoji.rb b/app/lib/emoji.rb
+new file mode 100644
+index 0000000..faa17a3
+--- /dev/null
++++ b/app/lib/emoji.rb
+@@ -0,0 +1,17 @@
++# frozen_string_literal: true
++
++class Emoji
++  TEXT_PRESENTATIONS = [
++    '#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '©', '®', '‼', '⁉', '™', 'ℹ', '↔', '↕', '↖', '↗', '↘', '↙', '↩', '↪', '⌨', '⏏', '⏭', '⏮', '⏯', '⏱', '⏲', '⏸', '⏹', '⏺', 'Ⓜ', '▪', '▫', '▶', '◀', '◻', '◼', '☀', '☁', '☂', '☃', '☄', '☎', '☑', '☘', '☝', '☠', '☢', '☣', '☦', '☪', '☮', '☯',
++    '☸', '☹', '☺', '♀', '♂', '♟', '♠', '♣', '♥', '♦', '♨', '♻', '♾', '⚒', '⚔', '⚕', '⚖', '⚗', '⚙', '⚛', '⚜', '⚠', '⚧', '⚰', '⚱', '⛈', '⛏', '⛑', '⛓', '⛩', '⛰', '⛱', '⛴', '⛷', '⛸', '⛹', '✂', '✈', '✉', '✌', '✍', '✏', '✒', '✔', '✖', '✝', '✡', '✳', '✴', '❄', '❇', '❣', '❤', '➡', '⤴', '⤵', '⬅', '⬆', '⬇',
++    '〰', '〽', '㊗', '㊙', '🅰', '🅱', '🅾', '🅿', '🈂', '🈷', '🌡', '🌤', '🌥', '🌦', '🌧', '🌨', '🌩', '🌪', '🌫', '🌬', '🌶', '🍽', '🎖', '🎗', '🎙', '🎚', '🎛', '🎞', '🎟', '🏋', '🏌', '🏍', '🏎', '🏔', '🏕', '🏖', '🏗', '🏘', '🏙', '🏚', '🏛', '🏜', '🏝', '🏞', '🏟', '🏳', '🏵', '🏷', '🐿', '👁',
++    '📽', '🕉', '🕊', '🕯', '🕰', '🕳', '🕴', '🕵', '🕶', '🕷', '🕸', '🕹', '🖇', '🖊', '🖋', '🖌', '🖍', '🖐', '🖥', '🖨', '🖱', '🖲', '🖼', '🗂', '🗃', '🗄', '🗑', '🗒', '🗓', '🗜', '🗝', '🗞', '🗡', '🗣', '🗨', '🗯', '🗳', '🗺', '🛋', '🛍', '🛎', '🛏', '🛠', '🛡', '🛢', '🛣', '🛤', '🛥', '🛩', '🛰', '🛳'
++  ].freeze
++
++  class << self
++    def normalize(char)
++      char += "\uFE0F" if TEXT_PRESENTATIONS.include?(char)
++      char
++    end
++  end
++end
+diff --git a/app/lib/status_cache_hydrator.rb b/app/lib/status_cache_hydrator.rb
+index d267514..d250ed5 100644
+--- a/app/lib/status_cache_hydrator.rb
++++ b/app/lib/status_cache_hydrator.rb
+@@ -77,6 +77,10 @@ class StatusCacheHydrator
+     payload[:quote_approval][:current_user] = status.quote_policy_for_account(account) if payload[:quote_approval]
+     payload[:quote] = hydrate_quote_payload(payload[:quote], status.quote, account, nested:) if payload[:quote]
+ 
++    reactions = status.reactions(account.id)
++    payload[:reactions] = serialized_reactions(account, reactions)
++    payload[:reactions_count] = reactions.sum(&:count)
++
+     if payload[:poll]
+       if fresh
+         # If the status is brand new, we don't need to look up votes in database
+@@ -157,6 +161,15 @@ class StatusCacheHydrator
+     ).as_json
+   end
+ 
++  def serialized_reactions(account, reactions)
++    ActiveModelSerializers::SerializableResource.new(
++      reactions,
++      each_serializer: REST::StatusReactionSerializer,
++      scope: account,
++      scope_name: :current_user
++    ).as_json
++  end
++
+   def payload_application
+     @status.application.present? ? serialized_status_application_json : nil
+   end
+diff --git a/app/lib/status_reaction_reach_finder.rb b/app/lib/status_reaction_reach_finder.rb
+new file mode 100644
+index 0000000..961aac7
+--- /dev/null
++++ b/app/lib/status_reaction_reach_finder.rb
+@@ -0,0 +1,33 @@
++# frozen_string_literal: true
++
++class StatusReactionReachFinder
++  # @param [StatusReaction] reaction
++  def initialize(reaction)
++    @status = reaction.status
++    @account = reaction.account
++  end
++
++  def inboxes
++    (followers_inboxes + status_author_inboxes).compact.uniq
++  end
++
++  private
++
++  def followers_inboxes
++    return @followers_inboxes if defined?(@followers_inboxes)
++
++    @followers_inboxes =
++      if @status.direct_visibility? || @status.limited_visibility?
++        []
++      else
++        @account.followers.inboxes
++      end
++  end
++
++  def status_author_inboxes
++    return [] if @status.account.local? || !@status.account.activitypub?
++    return [] if @status.account.shared_inbox_url.present? && followers_inboxes.include?(@status.account.shared_inbox_url)
++
++    [@status.account.inbox_url]
++  end
++end
+diff --git a/app/mailers/notification_mailer.rb b/app/mailers/notification_mailer.rb
+index db92186..d61ff0a 100644
+--- a/app/mailers/notification_mailer.rb
++++ b/app/mailers/notification_mailer.rb
+@@ -6,11 +6,11 @@ class NotificationMailer < ApplicationMailer
+          :routing
+ 
+   before_action :process_params
+-  with_options only: %i(mention favourite reblog quote) do
++  with_options only: %i(mention favourite reaction reblog quote) do
+     before_action :set_status
+     after_action :thread_by_conversation!
+   end
+-  before_action :set_account, only: [:follow, :favourite, :reblog, :follow_request]
++  before_action :set_account, only: [:follow, :favourite, :reaction, :reblog, :follow_request]
+   after_action :set_list_headers!
+ 
+   before_deliver :verify_functional_user
+@@ -39,6 +39,10 @@ class NotificationMailer < ApplicationMailer
+     mail subject: default_i18n_subject(name: @account.acct)
+   end
+ 
++  def reaction
++    mail subject: default_i18n_subject(name: @account.acct)
++  end
++
+   def reblog
+     mail subject: default_i18n_subject(name: @account.acct)
+   end
+diff --git a/app/models/concerns/account/associations.rb b/app/models/concerns/account/associations.rb
+index 82c1b8a..29d8d07 100644
+--- a/app/models/concerns/account/associations.rb
++++ b/app/models/concerns/account/associations.rb
+@@ -37,6 +37,7 @@ module Account::Associations
+         has_many :reports
+         has_many :scheduled_statuses
+         has_many :status_pins
++        has_many :status_reactions
+         has_many :statuses
+         has_many :keypairs
+         has_many :email_subscriptions
+diff --git a/app/models/concerns/account/interactions.rb b/app/models/concerns/account/interactions.rb
+index 308bd4c..c1ffa21 100644
+--- a/app/models/concerns/account/interactions.rb
++++ b/app/models/concerns/account/interactions.rb
+@@ -196,6 +196,10 @@ module Account::Interactions
+     status.proper.favourites.exists?(account: self)
+   end
+ 
++  def reacted?(status, name, custom_emoji = nil)
++    status.proper.status_reactions.exists?(account: self, name: name, custom_emoji: custom_emoji)
++  end
++
+   def bookmarked?(status)
+     status.proper.bookmarks.exists?(account: self)
+   end
+diff --git a/app/models/concerns/notification/groups.rb b/app/models/concerns/notification/groups.rb
+index f902952..ce3094b 100644
+--- a/app/models/concerns/notification/groups.rb
++++ b/app/models/concerns/notification/groups.rb
+@@ -4,7 +4,7 @@ module Notification::Groups
+   extend ActiveSupport::Concern
+ 
+   # `set_group_key!` needs to be updated if this list changes
+-  GROUPABLE_NOTIFICATION_TYPES = %i(favourite reblog follow admin.sign_up).freeze
++  GROUPABLE_NOTIFICATION_TYPES = %i(favourite reaction reblog follow admin.sign_up).freeze
+   MAXIMUM_GROUP_SPAN_HOURS = 12
+ 
+   included do
+@@ -15,7 +15,7 @@ module Notification::Groups
+     return if filtered? || GROUPABLE_NOTIFICATION_TYPES.exclude?(type)
+ 
+     type_prefix = case type
+-                  when :favourite, :reblog
++                  when :favourite, :reaction, :reblog
+                     [type, target_status&.id].join('-')
+                   when :follow, :'admin.sign_up'
+                     type
+diff --git a/app/models/notification.rb b/app/models/notification.rb
+index a8fb5e5..cd07aae 100644
+--- a/app/models/notification.rb
++++ b/app/models/notification.rb
+@@ -29,6 +29,7 @@ class Notification < ApplicationRecord
+     'Follow' => :follow,
+     'FollowRequest' => :follow_request,
+     'Favourite' => :favourite,
++    'StatusReaction' => :reaction,
+     'Poll' => :poll,
+     'Quote' => :quote,
+   }.freeze
+@@ -59,6 +60,10 @@ class Notification < ApplicationRecord
+       filterable: true,
+       baseline: true,
+     }.freeze,
++    reaction: {
++      filterable: true,
++      baseline: true,
++    }.freeze,
+     poll: {
+       filterable: false,
+       baseline: true,
+@@ -113,6 +118,7 @@ class Notification < ApplicationRecord
+     mention: [mention: :status],
+     quote: [quote: :status],
+     favourite: [favourite: :status],
++    reaction: [status_reaction: :status],
+     poll: [poll: :status],
+     update: :status,
+     quoted_update: :status,
+@@ -129,6 +135,7 @@ class Notification < ApplicationRecord
+     belongs_to :follow, inverse_of: :notification
+     belongs_to :follow_request, inverse_of: :notification
+     belongs_to :favourite, inverse_of: :notification
++    belongs_to :status_reaction, inverse_of: :notification
+     belongs_to :poll, inverse_of: false
+     belongs_to :report, inverse_of: false
+     belongs_to :account_relationship_severance_event, inverse_of: false
+@@ -155,6 +162,8 @@ class Notification < ApplicationRecord
+       status&.reblog
+     when :favourite
+       favourite&.status
++    when :reaction
++      status_reaction&.status
+     when :mention
+       mention&.status
+     when :quote
+@@ -173,6 +182,8 @@ class Notification < ApplicationRecord
+     end
+   end
+ 
++  alias reaction status_reaction
++
+   class << self
+     def browserable(types: [], exclude_types: [], from_account_id: nil, include_filtered: false)
+       requested_types = if types.empty?
+@@ -216,6 +227,8 @@ class Notification < ApplicationRecord
+           notification.status.reblog = cached_status
+         when :favourite
+           notification.favourite.status = cached_status
++        when :reaction
++          notification.status_reaction.status = cached_status
+         when :mention
+           notification.mention.status = cached_status
+         when :poll
+@@ -242,7 +255,7 @@ class Notification < ApplicationRecord
+     case activity_type
+     when 'Status'
+       self.from_account_id = type == :quoted_update ? activity&.quote&.quoted_account_id : activity&.account_id
+-    when 'Follow', 'Favourite', 'FollowRequest', 'Poll', 'Report', 'Quote', 'Collection'
++    when 'Follow', 'Favourite', 'StatusReaction', 'FollowRequest', 'Poll', 'Report', 'Quote', 'Collection'
+       self.from_account_id = activity&.account_id
+     when 'CollectionItem'
+       self.from_account_id = activity&.collection&.account_id
+diff --git a/app/models/notification_group.rb b/app/models/notification_group.rb
+index 1d43536..1e0beed 100644
+--- a/app/models/notification_group.rb
++++ b/app/models/notification_group.rb
+@@ -53,6 +53,7 @@ class NotificationGroup < ActiveModelSerializers::Model
+            :account_relationship_severance_event,
+            :account_warning,
+            :generated_annual_report,
++           :status_reaction,
+            to: :notification, prefix: false
+ 
+   class << self
+diff --git a/app/models/status.rb b/app/models/status.rb
+index d670cfb..1046360 100644
+--- a/app/models/status.rb
++++ b/app/models/status.rb
+@@ -94,6 +94,7 @@ class Status < ApplicationRecord
+   has_many :mentions, dependent: :destroy, inverse_of: :status
+   has_many :mentioned_accounts, through: :mentions, source: :account, class_name: 'Account'
+   has_many :media_attachments, dependent: :nullify
++  has_many :status_reactions, inverse_of: :status, dependent: :destroy
+   has_many :tagged_objects, dependent: :destroy
+   has_many :quotes, foreign_key: 'quoted_status_id', inverse_of: :quoted_status, dependent: :nullify
+ 
+@@ -284,6 +285,16 @@ class Status < ApplicationRecord
+     @emojis = CustomEmoji.from_text(fields.join(' '), account.domain)
+   end
+ 
++  def reactions(account_id = nil)
++    grouped_ordered_status_reactions.select(
++      [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count'].tap do |values|
++        values << StatusReaction.value_for_reaction_me_column(account_id)
++      end
++    ).to_a.tap do |records|
++      ActiveRecord::Associations::Preloader.new(records: records, associations: :custom_emoji).call
++    end
++  end
++
+   def ordered_media_attachments
+     if ordered_media_attachment_ids.nil?
+       # NOTE: sort Ruby-side to avoid hitting the database when the status is
+@@ -311,6 +322,10 @@ class Status < ApplicationRecord
+     status_stat&.quotes_count || 0
+   end
+ 
++  def reactions_count
++    status_stat&.reactions_count || 0
++  end
++
+   # Reblogs count received from an external instance
+   def untrusted_reblogs_count
+     status_stat&.untrusted_reblogs_count unless local?
+@@ -416,6 +431,12 @@ class Status < ApplicationRecord
+ 
+   private
+ 
++  def grouped_ordered_status_reactions
++    status_reactions
++      .group(:status_id, :name, :custom_emoji_id)
++      .order(Arel.sql('MIN(created_at)').asc)
++  end
++
+   def update_status_stat!(attrs)
+     return if marked_for_destruction? || destroyed?
+ 
+diff --git a/app/models/status_reaction.rb b/app/models/status_reaction.rb
+new file mode 100644
+index 0000000..214a67f
+--- /dev/null
++++ b/app/models/status_reaction.rb
+@@ -0,0 +1,82 @@
++# frozen_string_literal: true
++
++# == Schema Information
++#
++# Table name: status_reactions
++#
++#  id              :bigint(8)        not null, primary key
++#  name            :string           default(""), not null
++#  created_at      :datetime         not null
++#  updated_at      :datetime         not null
++#  account_id      :bigint(8)        not null
++#  custom_emoji_id :bigint(8)
++#  status_id       :bigint(8)        not null
++#
++class StatusReaction < ApplicationRecord
++  include Paginable
++
++  belongs_to :account
++  belongs_to :status, inverse_of: :status_reactions
++  belongs_to :custom_emoji, optional: true
++
++  has_one :notification, as: :activity, dependent: :destroy
++
++  validates :name, presence: true, uniqueness: { scope: [:account_id, :status_id] }
++  validates_with StatusReactionValidator
++
++  before_validation do
++    self.status = status.reblog if status&.reblog?
++  end
++
++  before_validation :normalize_name
++  before_validation :set_custom_emoji
++
++  after_create :increment_cache_counters
++  after_destroy :decrement_cache_counters
++
++  class << self
++    def value_for_reaction_me_column(account_id)
++      if account_id.nil?
++        'FALSE AS me'
++      else
++        sanitized_account_id = connection.quote(account_id)
++
++        <<~SQL.squish
++          EXISTS(
++            SELECT 1
++            FROM status_reactions inner_reactions
++            WHERE inner_reactions.account_id = #{sanitized_account_id}
++              AND inner_reactions.status_id = status_reactions.status_id
++              AND inner_reactions.name = status_reactions.name
++              AND (
++                inner_reactions.custom_emoji_id = status_reactions.custom_emoji_id
++                OR inner_reactions.custom_emoji_id IS NULL
++                  AND status_reactions.custom_emoji_id IS NULL
++              )
++          ) AS me
++        SQL
++      end
++    end
++  end
++
++  private
++
++  def increment_cache_counters
++    status.with_lock('FOR NO KEY UPDATE') { status.increment_count!(:reactions_count) }
++  end
++
++  def decrement_cache_counters
++    return if association(:status).loaded? && status.marked_for_destruction?
++
++    status.with_lock('FOR NO KEY UPDATE') { status.decrement_count!(:reactions_count) }
++  end
++
++  # Sets custom_emoji to nil when disabled.
++  def set_custom_emoji
++    self.custom_emoji = CustomEmoji.find_by(disabled: false, shortcode: name, domain: custom_emoji.domain) if name.present? && custom_emoji.present?
++  end
++
++  def normalize_name
++    self.name = Emoji.normalize(name) if name.present?
++  end
++end
+diff --git a/app/models/status_stat.rb b/app/models/status_stat.rb
+index 24129cf..89a0f5c 100644
+--- a/app/models/status_stat.rb
++++ b/app/models/status_stat.rb
+@@ -7,6 +7,7 @@
+ #  id                         :bigint(8)        not null, primary key
+ #  favourites_count           :bigint(8)        default(0), not null
+ #  quotes_count               :bigint(8)        default(0), not null
++#  reactions_count            :bigint(8)        default(0), not null
+ #  reblogs_count              :bigint(8)        default(0), not null
+ #  replies_count              :bigint(8)        default(0), not null
+ #  untrusted_favourites_count :bigint(8)
+@@ -39,6 +40,10 @@ class StatusStat < ApplicationRecord
+     [attributes['quotes_count'], 0].max
+   end
+ 
++  def reactions_count
++    [attributes['reactions_count'], 0].max
++  end
++
+   private
+ 
+   def clamp_untrusted_counts
+diff --git a/app/models/user_settings.rb b/app/models/user_settings.rb
+index 578cfdd..896336d 100644
+--- a/app/models/user_settings.rb
++++ b/app/models/user_settings.rb
+@@ -50,6 +50,7 @@ class UserSettings
+     setting :follow, default: true
+     setting :reblog, default: false
+     setting :favourite, default: false
++    setting :reaction, default: false
+     setting :mention, default: true
+     setting :quote, default: true
+     setting :follow_request, default: true
+diff --git a/app/policies/status_policy.rb b/app/policies/status_policy.rb
+index 0ec4a03..466653f 100644
+--- a/app/policies/status_policy.rb
++++ b/app/policies/status_policy.rb
+@@ -25,6 +25,10 @@ class StatusPolicy < ApplicationPolicy
+     show? && !blocking_author?
+   end
+ 
++  def react?
++    show? && !blocking_author?
++  end
++
+   def destroy?
+     owned?
+   end
+diff --git a/app/presenters/status_reaction_presenter.rb b/app/presenters/status_reaction_presenter.rb
+new file mode 100644
+index 0000000..e629a7e
+--- /dev/null
++++ b/app/presenters/status_reaction_presenter.rb
+@@ -0,0 +1,5 @@
++# frozen_string_literal: true
++
++class StatusReactionPresenter < ActiveModelSerializers::Model
++  attributes :id, :name, :custom_emoji, :count, :me
++end
+diff --git a/app/presenters/status_relationships_presenter.rb b/app/presenters/status_relationships_presenter.rb
+index 060a0a8..9c05762 100644
+--- a/app/presenters/status_relationships_presenter.rb
++++ b/app/presenters/status_relationships_presenter.rb
+@@ -3,8 +3,8 @@
+ class StatusRelationshipsPresenter
+   PINNABLE_VISIBILITIES = %w(public unlisted private).freeze
+ 
+-  attr_reader :reblogs_map, :favourites_map, :mutes_map, :pins_map,
+-              :bookmarks_map, :filters_map, :attributes_map
++  attr_reader :reblogs_map, :favourites_map, :reactions_map, :mutes_map,
++              :pins_map, :bookmarks_map, :filters_map, :attributes_map
+ 
+   def initialize(statuses, current_account_id = nil, **options)
+     @current_account_id = current_account_id
+@@ -18,6 +18,7 @@ class StatusRelationshipsPresenter
+       @filters_map     = {}
+       @reblogs_map     = {}
+       @favourites_map  = {}
++      @reactions_map   = {}
+       @bookmarks_map   = {}
+       @mutes_map       = {}
+       @pins_map        = {}
+@@ -33,6 +34,7 @@ class StatusRelationshipsPresenter
+       @filters_map     = build_filters_map(statuses.flat_map { |s| [s, s.proper.quote&.quoted_status] }.compact.uniq, current_account_id).merge(options[:filters_map] || {})
+       @reblogs_map     = Status.reblogs_map(status_ids, current_account_id).merge(options[:reblogs_map] || {})
+       @favourites_map  = Status.favourites_map(status_ids, current_account_id).merge(options[:favourites_map] || {})
++      @reactions_map   = build_reactions_map(status_ids, current_account_id).merge(options[:reactions_map] || {})
+       @bookmarks_map   = Status.bookmarks_map(status_ids, current_account_id).merge(options[:bookmarks_map] || {})
+       @mutes_map       = Status.mutes_map(conversation_ids, current_account_id).merge(options[:mutes_map] || {})
+       @pins_map        = Status.pins_map(pinnable_status_ids, current_account_id).merge(options[:pins_map] || {})
+@@ -59,4 +61,19 @@ class StatusRelationshipsPresenter
+       end
+     end
+   end
++
++  def build_reactions_map(status_ids, current_account_id)
++    reactions = StatusReaction.select(
++      [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count'].tap do |values|
++        values << StatusReaction.value_for_reaction_me_column(current_account_id)
++      end
++    ).where(status_id: status_ids).group(:status_id, :name, :custom_emoji_id).order(Arel.sql('MIN(created_at)').asc).to_a
++
++    ActiveRecord::Associations::Preloader.new(records: reactions, associations: :custom_emoji).call
++
++    reactions.each_with_object({}) do |reaction, h|
++      h[reaction.status_id] ||= []
++      h[reaction.status_id].push(StatusReactionPresenter.new(name: reaction.name, custom_emoji: reaction.custom_emoji, count: reaction.count, me: reaction.me))
++    end
++  end
+ end
+diff --git a/app/serializers/activitypub/emoji_reaction_serializer.rb b/app/serializers/activitypub/emoji_reaction_serializer.rb
+new file mode 100644
+index 0000000..244872a
+--- /dev/null
++++ b/app/serializers/activitypub/emoji_reaction_serializer.rb
+@@ -0,0 +1,39 @@
++# frozen_string_literal: true
++
++class ActivityPub::EmojiReactionSerializer < ActivityPub::Serializer
++  context_extensions :emoji, :emoji_react
++
++  attributes :id, :type, :actor, :content
++  attribute :virtual_object, key: :object
++  attribute :custom_emoji, key: :tag, unless: -> { object.custom_emoji.nil? }
++
++  def id
++    [ActivityPub::TagManager.instance.uri_for(object.account), '#emoji_reactions/', object.id].join
++  end
++
++  def type
++    'EmojiReact'
++  end
++
++  def actor
++    ActivityPub::TagManager.instance.uri_for(object.account)
++  end
++
++  def virtual_object
++    ActivityPub::TagManager.instance.uri_for(object.status)
++  end
++
++  def content
++    if object.custom_emoji.nil?
++      object.name
++    else
++      ":#{object.name}:"
++    end
++  end
++
++  alias reaction content
++
++  def custom_emoji
++    [ActivityPub::EmojiSerializer.new(object.custom_emoji).serializable_hash]
++  end
++end
+diff --git a/app/serializers/activitypub/undo_emoji_reaction_serializer.rb b/app/serializers/activitypub/undo_emoji_reaction_serializer.rb
+new file mode 100644
+index 0000000..49f0c1c
+--- /dev/null
++++ b/app/serializers/activitypub/undo_emoji_reaction_serializer.rb
+@@ -0,0 +1,19 @@
++# frozen_string_literal: true
++
++class ActivityPub::UndoEmojiReactionSerializer < ActivityPub::Serializer
++  attributes :id, :type, :actor
++
++  has_one :object, serializer: ActivityPub::EmojiReactionSerializer
++
++  def id
++    [ActivityPub::TagManager.instance.uri_for(object.account), '#emoji_reactions/', object.id, '/undo'].join
++  end
++
++  def type
++    'Undo'
++  end
++
++  def actor
++    ActivityPub::TagManager.instance.uri_for(object.account)
++  end
++end
+diff --git a/app/serializers/rest/instance_serializer.rb b/app/serializers/rest/instance_serializer.rb
+index a4d6909..27143a5 100644
+--- a/app/serializers/rest/instance_serializer.rb
++++ b/app/serializers/rest/instance_serializer.rb
+@@ -105,6 +105,10 @@ class REST::InstanceSerializer < ActiveModel::Serializer
+         max_expiration: PollExpirationValidator::MAX_EXPIRATION,
+       },
+ 
++      reactions: {
++        max_reactions: StatusReactionValidator::LIMIT,
++      },
++
+       translation: {
+         enabled: TranslationService.configured?,
+       },
+diff --git a/app/serializers/rest/notification_group_serializer.rb b/app/serializers/rest/notification_group_serializer.rb
+index b47ff41..3e08551 100644
+--- a/app/serializers/rest/notification_group_serializer.rb
++++ b/app/serializers/rest/notification_group_serializer.rb
+@@ -21,6 +21,7 @@ class REST::NotificationGroupSerializer < ActiveModel::Serializer
+   belongs_to :account_warning, key: :moderation_warning, if: :moderation_warning_event?, serializer: REST::AccountWarningSerializer
+   belongs_to :generated_annual_report, key: :annual_report, if: :annual_report_event?, serializer: REST::AnnualReportEventSerializer
+   belongs_to :target_collection, key: :collection, if: :collection_type?, serializer: REST::CollectionSerializer
++  belongs_to :status_reaction, key: :reaction, if: :single_reaction?, serializer: REST::StatusReactionSerializer
+ 
+   def sample_account_ids
+     object.sample_accounts.pluck(:id).map(&:to_s)
+@@ -31,7 +32,11 @@ class REST::NotificationGroupSerializer < ActiveModel::Serializer
+   end
+ 
+   def status_type?
+-    [:favourite, :reblog, :status, :mention, :poll, :update, :quote, :quoted_update].include?(object.type)
++    [:favourite, :reaction, :reblog, :status, :mention, :poll, :update, :quote, :quoted_update].include?(object.type)
++  end
++
++  def single_reaction?
++    object.type == :reaction && object.notifications_count == 1
+   end
+ 
+   def collection_type?
+diff --git a/app/serializers/rest/notification_serializer.rb b/app/serializers/rest/notification_serializer.rb
+index 0fb809f..77496ae 100644
+--- a/app/serializers/rest/notification_serializer.rb
++++ b/app/serializers/rest/notification_serializer.rb
+@@ -18,6 +18,7 @@ class REST::NotificationSerializer < ActiveModel::Serializer
+   belongs_to :account_relationship_severance_event, key: :event, if: :relationship_severance_event?, serializer: REST::AccountRelationshipSeveranceEventSerializer
+   belongs_to :account_warning, key: :moderation_warning, if: :moderation_warning_event?, serializer: REST::AccountWarningSerializer
+   belongs_to :target_collection, key: :collection, if: :collection_type?, serializer: REST::CollectionSerializer
++  belongs_to :status_reaction, key: :reaction, if: :reaction_type?, serializer: REST::StatusReactionSerializer
+ 
+   def id
+     object.id.to_s
+@@ -28,7 +29,11 @@ class REST::NotificationSerializer < ActiveModel::Serializer
+   end
+ 
+   def status_type?
+-    [:favourite, :reblog, :status, :mention, :poll, :update, :quoted_update, :quote].include?(object.type)
++    [:favourite, :reaction, :reblog, :status, :mention, :poll, :update, :quoted_update, :quote].include?(object.type)
++  end
++
++  def reaction_type?
++    object.type == :reaction
+   end
+ 
+   def collection_type?
+diff --git a/app/serializers/rest/status_reaction_serializer.rb b/app/serializers/rest/status_reaction_serializer.rb
+new file mode 100644
+index 0000000..9125a9a
+--- /dev/null
++++ b/app/serializers/rest/status_reaction_serializer.rb
+@@ -0,0 +1,63 @@
++# frozen_string_literal: true
++
++class REST::StatusReactionSerializer < ActiveModel::Serializer
++  include RoutingHelper
++
++  attributes :name
++
++  attribute :id, if: :exclude_count?
++  attribute :me, if: :include_me?
++  attribute :url, if: :custom_emoji?
++  attribute :static_url, if: :custom_emoji?
++  attribute :count, unless: :exclude_count?
++
++  belongs_to :account, serializer: REST::AccountSerializer, if: :include_account?
++
++  delegate :count, to: :object
++
++  def id
++    object.id.to_s
++  end
++
++  def include_me?
++    !exclude_count? && current_user?
++  end
++
++  def include_account?
++    instance_options[:include_account]
++  end
++
++  def exclude_count?
++    instance_options[:exclude_count] || !object.respond_to?(:count)
++  end
++
++  def current_user?
++    !current_user.nil?
++  end
++
++  def custom_emoji?
++    object.custom_emoji.present?
++  end
++
++  def name
++    if extern?
++      [object.name, '@', object.custom_emoji.domain].join
++    else
++      object.name
++    end
++  end
++
++  def url
++    full_asset_url(object.custom_emoji.image.url)
++  end
++
++  def static_url
++    full_asset_url(object.custom_emoji.image.url(:static))
++  end
++
++  private
++
++  def extern?
++    custom_emoji? && object.custom_emoji.domain.present?
++  end
++end
+diff --git a/app/serializers/rest/status_serializer.rb b/app/serializers/rest/status_serializer.rb
+index c06cdc1..c3592d4 100644
+--- a/app/serializers/rest/status_serializer.rb
++++ b/app/serializers/rest/status_serializer.rb
+@@ -8,7 +8,7 @@ class REST::StatusSerializer < ActiveModel::Serializer
+   attributes :id, :created_at, :in_reply_to_id, :in_reply_to_account_id,
+              :sensitive, :spoiler_text, :visibility, :language,
+              :uri, :url, :replies_count, :reblogs_count,
+-             :favourites_count, :quotes_count, :edited_at
++             :favourites_count, :reactions_count, :quotes_count, :edited_at
+ 
+   attribute :favourited, if: :current_user?
+   attribute :reblogged, if: :current_user?
+@@ -28,6 +28,7 @@ class REST::StatusSerializer < ActiveModel::Serializer
+   has_many :ordered_mentions, key: :mentions
+   has_many :tags
+   has_many :emojis, serializer: REST::CustomEmojiSerializer
++  has_many :reactions, serializer: REST::StatusReactionSerializer
+   has_many :tagged_collections, serializer: REST::CollectionSerializer
+ 
+   # Due to a ActiveModel::Serializer quirk, if you change any of the following, have a look at
+@@ -104,6 +105,10 @@ class REST::StatusSerializer < ActiveModel::Serializer
+     relationships&.attributes_map&.dig(object.id, :quotes_count) || object.quotes_count
+   end
+ 
++  def reactions_count
++    relationships&.attributes_map&.dig(object.id, :reactions_count) || object.reactions_count
++  end
++
+   def favourited
+     if relationships
+       relationships.favourites_map[object.id] || false
+@@ -167,6 +172,14 @@ class REST::StatusSerializer < ActiveModel::Serializer
+     object.active_mentions.to_a.sort_by(&:id)
+   end
+ 
++  def reactions
++    if relationships && current_user?
++      relationships.reactions_map[object.id] || []
++    else
++      object.reactions(current_user&.account&.id)
++    end
++  end
++
+   def tagged_collections
+     object.tagged_objects.filter_map { |tagged_object| tagged_object.object if tagged_object.ap_type == 'FeaturedCollection' }
+   end
+diff --git a/app/serializers/rest/v1/instance_serializer.rb b/app/serializers/rest/v1/instance_serializer.rb
+index a1d51f5..8386da6 100644
+--- a/app/serializers/rest/v1/instance_serializer.rb
++++ b/app/serializers/rest/v1/instance_serializer.rb
+@@ -75,6 +75,10 @@ class REST::V1::InstanceSerializer < ActiveModel::Serializer
+         min_expiration: PollExpirationValidator::MIN_EXPIRATION,
+         max_expiration: PollExpirationValidator::MAX_EXPIRATION,
+       },
++
++      reactions: {
++        max_reactions: StatusReactionValidator::LIMIT,
++      },
+     }
+   end
+ 
+diff --git a/app/services/delete_account_service.rb b/app/services/delete_account_service.rb
+index 84a4ec2..5005d4d 100644
+--- a/app/services/delete_account_service.rb
++++ b/app/services/delete_account_service.rb
+@@ -155,6 +155,7 @@ class DeleteAccountService < BaseService
+     purge_polls!
+     purge_generated_notifications!
+     purge_favourites!
++    purge_status_reactions!
+     purge_bookmarks!
+     purge_feeds!
+     purge_other_associations!
+@@ -207,6 +208,22 @@ class DeleteAccountService < BaseService
+     end
+   end
+ 
++  def purge_status_reactions!
++    @account.status_reactions.in_batches do |status_reactions|
++      ids = StatusReaction.transaction do
++        rows = status_reactions.lock.pluck(:id, :status_id)
++        counts = rows.map(&:last).tally
++        StatusReaction.where(id: rows.map(&:first)).delete_all
++        counts.sort.each do |status_id, count|
++          StatusStat.where(status_id: status_id).update_all(['reactions_count = GREATEST(0, reactions_count - ?)', count])
++        end
++        counts.keys
++      end
++      Chewy.strategy.current.update(StatusesIndex, ids) if Chewy.enabled?
++      Rails.cache.delete_multi(ids.flat_map { |id| ["v3:statuses/#{id}", "statuses/show:v3:statuses/#{id}"] })
++    end
++  end
++
+   def purge_bookmarks!
+     @account.bookmarks.in_batches do |bookmarks|
+       Chewy.strategy.current.update(StatusesIndex, bookmarks.pluck(:status_id)) if Chewy.enabled?
+diff --git a/app/services/react_service.rb b/app/services/react_service.rb
+new file mode 100644
+index 0000000..d3d232d
+--- /dev/null
++++ b/app/services/react_service.rb
+@@ -0,0 +1,55 @@
++# frozen_string_literal: true
++
++class ReactService < BaseService
++  include Authorization
++  include Payloadable
++
++  def call(account, status, emoji)
++    status = status.proper
++    authorize_with account, status, :react?
++    emoji = Emoji.normalize(emoji.to_s)
++    name, domain = split_emoji(emoji)
++    raise Mastodon::ValidationError, I18n.t('reactions.errors.remote_emoji_on_remote_status') if domain.present? && !status.local?
++
++    custom_emoji = CustomEmoji.find_by(shortcode: name, domain: domain)
++    reaction = account.with_lock('FOR NO KEY UPDATE') do
++      account.status_reactions.find_or_create_by!(status: status, name: name, custom_emoji: custom_emoji)
++    end
++    return reaction unless reaction.previously_new_record?
++
++    Trends.statuses.register(status)
++
++    create_notification(reaction)
++    increment_statistics
++
++    reaction
++  end
++
++  private
++
++  def split_emoji(emoji)
++    emoji.to_s.split('@', 2)
++  end
++
++  def create_notification(reaction)
++    status = reaction.status
++
++    LocalNotificationWorker.perform_async(status.account_id, reaction.id, 'StatusReaction', 'reaction') if status.account.local?
++
++    inboxes = StatusReactionReachFinder.new(reaction).inboxes
++    return if inboxes.empty?
++
++    json = build_json(reaction)
++    ActivityPub::DeliveryWorker.push_bulk(inboxes, limit: 1_000) do |inbox_url|
++      [json, reaction.account_id, inbox_url]
++    end
++  end
++
++  def increment_statistics
++    ActivityTracker.increment('activity:interactions')
++  end
++
++  def build_json(reaction)
++    serialize_payload(reaction, ActivityPub::EmojiReactionSerializer).to_json
++  end
++end
+diff --git a/app/services/unreact_service.rb b/app/services/unreact_service.rb
+new file mode 100644
+index 0000000..bae5f0b
+--- /dev/null
++++ b/app/services/unreact_service.rb
+@@ -0,0 +1,40 @@
++# frozen_string_literal: true
++
++class UnreactService < BaseService
++  include Payloadable
++
++  def call(account, status, emoji, reaction_id: nil)
++    status = status.reblog if status.reblog?
++    emoji = Emoji.normalize(emoji.to_s)
++    name, domain = split_emoji(emoji)
++    custom_emoji = CustomEmoji.find_by(shortcode: name, domain: domain)
++    reactions = StatusReaction.where(account: account, status: status, name: name, custom_emoji: custom_emoji)
++    reactions = reactions.where(id: reaction_id) if reaction_id
++    reaction = reactions.first
++    return if reaction.nil?
++
++    reaction.with_lock { reaction.destroy! }
++    create_notification(reaction)
++    reaction
++  end
++
++  private
++
++  def split_emoji(emoji)
++    emoji.to_s.split('@', 2)
++  end
++
++  def create_notification(reaction)
++    inboxes = StatusReactionReachFinder.new(reaction).inboxes
++    return if inboxes.empty?
++
++    json = build_json(reaction)
++    ActivityPub::DeliveryWorker.push_bulk(inboxes, limit: 1_000) do |inbox_url|
++      [json, reaction.account_id, inbox_url]
++    end
++  end
++
++  def build_json(reaction)
++    serialize_payload(reaction, ActivityPub::UndoEmojiReactionSerializer).to_json
++  end
++end
+diff --git a/app/validators/status_reaction_validator.rb b/app/validators/status_reaction_validator.rb
+new file mode 100644
+index 0000000..96c72fb
+--- /dev/null
++++ b/app/validators/status_reaction_validator.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++class StatusReactionValidator < ActiveModel::Validator
++  SUPPORTED_EMOJIS = ReactionValidator::SUPPORTED_EMOJIS
++
++  LIMIT = 1
++
++  def validate(reaction)
++    return if reaction.name.blank?
++
++    reaction.errors.add(:name, I18n.t('reactions.errors.unrecognized_emoji')) if reaction.custom_emoji_id.blank? && !unicode_emoji?(reaction.name)
++    reaction.errors.add(:base, I18n.t('reactions.errors.limit_reached')) if reaction.account.local? && new_reaction?(reaction) && limit_reached?(reaction)
++  end
++
++  private
++
++  def unicode_emoji?(name)
++    SUPPORTED_EMOJIS.include?(name)
++  end
++
++  def new_reaction?(reaction)
++    !reaction.status.status_reactions.exists?(account: reaction.account, name: reaction.name, custom_emoji: reaction.custom_emoji)
++  end
++
++  def limit_reached?(reaction)
++    reaction.status.status_reactions.where(account: reaction.account).count >= LIMIT
++  end
++end
+diff --git a/app/views/notification_mailer/reaction.html.haml b/app/views/notification_mailer/reaction.html.haml
+new file mode 100644
+index 0000000..c706b3f
+--- /dev/null
++++ b/app/views/notification_mailer/reaction.html.haml
+@@ -0,0 +1,16 @@
++= content_for :heading do
++  = render 'application/mailer/heading',
++           image_url: frontend_asset_url('images/mailer-new/heading/reaction.png'),
++           subtitle: t('notification_mailer.reaction.body', name: @account.pretty_acct),
++           title: t('notification_mailer.reaction.title')
++%table.email-w-full{ cellspacing: 0, cellpadding: 0, border: 0, role: 'presentation' }
++  %tr
++    %td.email-body-padding-td
++      %table.email-inner-card-table{ cellspacing: 0, cellpadding: 0, border: 0, role: 'presentation' }
++        %tr
++          %td.email-inner-card-td
++            = render 'status', status: @status, time_zone: @me.user_time_zone
++            %table.email-w-full{ cellspacing: 0, cellpadding: 0, border: 0, role: 'presentation' }
++              %tr
++                %td.email-padding-top-24
++                  = render 'application/mailer/button', text: t('application_mailer.view_status'), url: web_url("@#{@status.account.pretty_acct}/#{@status.id}")
+diff --git a/app/views/notification_mailer/reaction.text.erb b/app/views/notification_mailer/reaction.text.erb
+new file mode 100644
+index 0000000..fa30d70
+--- /dev/null
++++ b/app/views/notification_mailer/reaction.text.erb
+@@ -0,0 +1,5 @@
++<%= raw t('application_mailer.salutation', name: display_name(@me)) %>
++
++<%= raw t('notification_mailer.reaction.body', name: @account.pretty_acct) %>
++
++<%= render 'status', status: @status %>
+diff --git a/app/views/settings/preferences/notifications/show.html.haml b/app/views/settings/preferences/notifications/show.html.haml
+index f9abb4b..b431326 100644
+--- a/app/views/settings/preferences/notifications/show.html.haml
++++ b/app/views/settings/preferences/notifications/show.html.haml
+@@ -17,6 +17,7 @@
+       = ff.input :'notification_emails.follow_request', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.follow_request')
+       = ff.input :'notification_emails.reblog', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.reblog')
+       = ff.input :'notification_emails.favourite', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.favourite')
++      = ff.input :'notification_emails.reaction', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.reaction')
+       = ff.input :'notification_emails.mention', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.mention')
+       = ff.input :'notification_emails.quote', wrapper: :with_label, label: I18n.t('simple_form.labels.notification_emails.quote')
+ 
+diff --git a/app/workers/unreact_worker.rb b/app/workers/unreact_worker.rb
+new file mode 100644
+index 0000000..1010ba6
+--- /dev/null
++++ b/app/workers/unreact_worker.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++class UnreactWorker
++  include Sidekiq::Worker
++
++  def perform(account_id, status_id, emoji, reaction_id = nil)
++    UnreactService.new.call(Account.find(account_id), Status.find(status_id), emoji, reaction_id: reaction_id)
++  rescue ActiveRecord::RecordNotFound
++    true
++  end
++end
+diff --git a/config/locales/custom/status-reactions/en.yml b/config/locales/custom/status-reactions/en.yml
+new file mode 100644
+index 0000000..c22aa7b
+--- /dev/null
++++ b/config/locales/custom/status-reactions/en.yml
+@@ -0,0 +1,16 @@
++en:
++  unsubscriptions:
++    notification_emails:
++      reaction: reaction notification emails
++  reactions:
++    errors:
++      remote_emoji_on_remote_status: You cannot use a remote custom emoji to react to a remote post
++  notification_mailer:
++    reaction:
++      body: '%{name} reacted to your post:'
++      subject: "%{name} reacted to your post"
++      title: New reaction
++  simple_form:
++    labels:
++      notification_emails:
++        reaction: Someone reacted to your post
+diff --git a/config/routes/api.rb b/config/routes/api.rb
+index f89d5a6..9a12539 100644
+--- a/config/routes/api.rb
++++ b/config/routes/api.rb
+@@ -15,6 +15,7 @@ namespace :api, format: false do
+       scope module: :statuses do
+         resources :reblogged_by, controller: :reblogged_by_accounts, only: :index
+         resources :favourited_by, controller: :favourited_by_accounts, only: :index
++        resources :reactions, controller: :reactions, only: :index
+         resource :reblog, only: :create
+         resource :context, only: :show
+         post :unreblog, to: 'reblogs#destroy'
+@@ -28,6 +29,10 @@ namespace :api, format: false do
+         resource :favourite, only: :create
+         post :unfavourite, to: 'favourites#destroy'
+ 
++        # Foreign custom emojis are encoded as shortcode@domain.tld.
++        post '/react/:id', to: 'reactions#create', constraints: { id: %r{[^/]+} }
++        post '/unreact/:id', to: 'reactions#destroy', constraints: { id: %r{[^/]+} }
++
+         resource :bookmark, only: :create
+         post :unbookmark, to: 'bookmarks#destroy'
+ 
+diff --git a/lib/mastodon/cli/cache.rb b/lib/mastodon/cli/cache.rb
+index 9f66cd4..83230c1 100644
+--- a/lib/mastodon/cli/cache.rb
++++ b/lib/mastodon/cli/cache.rb
+@@ -64,6 +64,7 @@ module Mastodon::CLI
+         status_stat.reblogs_count    = status.reblogs.count
+         status_stat.favourites_count = status.favourites.count
+         status_stat.quotes_count     = status.quotes.accepted.count
++        status_stat.reactions_count  = status.status_reactions.count
+ 
+         status_stat.save if status_stat.changed?
+       end
+diff --git a/spec/fabricators/status_reaction_fabricator.rb b/spec/fabricators/status_reaction_fabricator.rb
+new file mode 100644
+index 0000000..34ff4d0
+--- /dev/null
++++ b/spec/fabricators/status_reaction_fabricator.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++Fabricator(:status_reaction) do
++  account { Fabricate.build(:account) }
++  status { Fabricate.build(:status) }
++  name '👍'
++end
+diff --git a/spec/lib/activitypub/activity/emoji_react_spec.rb b/spec/lib/activitypub/activity/emoji_react_spec.rb
+new file mode 100644
+index 0000000..83930d5
+--- /dev/null
++++ b/spec/lib/activitypub/activity/emoji_react_spec.rb
+@@ -0,0 +1,41 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::Activity::EmojiReact do
++  subject { described_class.new(json, sender) }
++
++  let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++  let(:status) { Fabricate(:status, account: status_author, uri: 'https://target.example/statuses/1') }
++  let(:status_author) { Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob') }
++  let(:json) do
++    {
++      '@context': 'https://www.w3.org/ns/activitystreams',
++      id: 'https://sender.example/activities/1',
++      type: 'EmojiReact',
++      actor: sender.uri,
++      content: '👍',
++      object: status.uri,
++    }.with_indifferent_access
++  end
++
++  describe '#perform' do
++    it 'stores reactions for resolved remote statuses' do
++      subject.perform
++
++      expect(status.status_reactions.where(account: sender, name: '👍')).to exist
++    end
++
++    context 'with a text-presentation emoji' do
++      before do
++        json[:content] = '❤'
++      end
++
++      it 'stores the normalized emoji' do
++        subject.perform
++
++        expect(status.status_reactions.where(account: sender, name: '❤️')).to exist
++      end
++    end
++  end
++end
+diff --git a/spec/lib/activitypub/activity/like_spec.rb b/spec/lib/activitypub/activity/like_spec.rb
+index 640d61a..4ab801d 100644
+--- a/spec/lib/activitypub/activity/like_spec.rb
++++ b/spec/lib/activitypub/activity/like_spec.rb
+@@ -27,5 +27,104 @@ RSpec.describe ActivityPub::Activity::Like do
+     it 'creates a favourite from sender to status' do
+       expect(sender.favourited?(status)).to be true
+     end
++
++    context 'with reaction content on a remote status' do
++      let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++      let(:recipient) { Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob') }
++      let(:status) { Fabricate(:status, account: recipient, uri: 'https://target.example/statuses/1') }
++      let(:json) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Like',
++          actor: sender.uri,
++          content: '👍',
++          object: status.uri,
++        }.with_indifferent_access
++      end
++
++      it 'stores a reaction instead of a favourite' do
++        expect(status.status_reactions.where(account: sender, name: '👍')).to exist
++        expect(sender.favourited?(status)).to be false
++      end
++    end
++
++    context 'with an invalid custom emoji reaction' do
++      let(:json) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Like',
++          actor: ActivityPub::TagManager.instance.uri_for(sender),
++          content: ':missing:',
++          object: ActivityPub::TagManager.instance.uri_for(status),
++        }.with_indifferent_access
++      end
++
++      it 'consumes the reaction attempt without creating a favourite' do
++        expect(sender.favourited?(status)).to be false
++        expect(status.status_reactions.where(account: sender)).to be_empty
++      end
++    end
++
++    context 'with text-presentation reaction content' do
++      let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++      let(:recipient) { Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob') }
++      let(:status) { Fabricate(:status, account: recipient, uri: 'https://target.example/statuses/1') }
++      let(:json) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Like',
++          actor: sender.uri,
++          content: '❤',
++          object: status.uri,
++        }.with_indifferent_access
++      end
++
++      it 'stores the normalized reaction' do
++        expect(status.status_reactions.where(account: sender, name: '❤️')).to exist
++      end
++    end
++
++    context 'with a Misskey reaction on a remote status' do
++      let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++      let(:recipient) { Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob') }
++      let(:status) { Fabricate(:status, account: recipient, uri: 'https://target.example/statuses/1') }
++      let(:json) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Like',
++          actor: sender.uri,
++          _misskey_reaction: '❤',
++          object: status.uri,
++        }.with_indifferent_access
++      end
++
++      it 'stores the normalized reaction instead of a favourite' do
++        expect(status.status_reactions.where(account: sender, name: '❤️')).to exist
++        expect(sender.favourited?(status)).to be false
++      end
++    end
++
++    context 'with a plain Like on a remote status' do
++      let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++      let(:recipient) { Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob') }
++      let(:status) { Fabricate(:status, account: recipient, uri: 'https://target.example/statuses/1') }
++      let(:json) do
++        {
++          '@context': 'https://www.w3.org/ns/activitystreams',
++          id: 'foo',
++          type: 'Like',
++          actor: sender.uri,
++          object: status.uri,
++        }.with_indifferent_access
++      end
++
++      it 'does not create a favourite' do
++        expect(sender.favourited?(status)).to be false
++      end
++    end
+   end
+ end
+diff --git a/spec/lib/activitypub/activity/undo_spec.rb b/spec/lib/activitypub/activity/undo_spec.rb
+index 58e71fc..5645f05 100644
+--- a/spec/lib/activitypub/activity/undo_spec.rb
++++ b/spec/lib/activitypub/activity/undo_spec.rb
+@@ -175,6 +175,71 @@ RSpec.describe ActivityPub::Activity::Undo do
+         subject.perform
+         expect(sender.favourited?(status)).to be false
+       end
++
++      context 'with reaction content on a remote status' do
++        let(:status) { Fabricate(:status, account: Fabricate(:account, domain: 'target.example', uri: 'https://target.example/users/bob'), uri: 'https://target.example/statuses/1') }
++
++        let(:object_json) do
++          {
++            id: 'bar',
++            type: 'Like',
++            actor: sender.uri,
++            content: '👍',
++            object: status.uri,
++          }
++        end
++
++        before do
++          status.status_reactions.create!(account: sender, name: '👍')
++        end
++
++        it 'deletes reaction from sender to status' do
++          subject.perform
++          expect(status.status_reactions.where(account: sender, name: '👍')).to_not exist
++        end
++
++        context 'when the emoji needs normalization' do
++          before do
++            object_json[:content] = '❤'
++            status.status_reactions.delete_all
++            status.status_reactions.create!(account: sender, name: '❤️')
++          end
++
++          it 'deletes the normalized reaction' do
++            subject.perform
++
++            expect(status.status_reactions.where(account: sender, name: '❤️')).to_not exist
++          end
++        end
++      end
++
++      context 'with reaction content and an existing favourite on a local status' do
++        before do
++          object_json[:content] = '👍'
++          status.status_reactions.create!(account: sender, name: '👍')
++        end
++
++        it 'deletes the reaction without deleting the favourite' do
++          subject.perform
++
++          expect(status.status_reactions.where(account: sender, name: '👍')).to_not exist
++          expect(sender.favourited?(status)).to be true
++        end
++      end
++
++      context 'with a Misskey reaction and an existing favourite' do
++        before do
++          object_json[:_misskey_reaction] = '❤'
++          status.status_reactions.create!(account: sender, name: '❤️')
++        end
++
++        it 'deletes the normalized reaction without deleting the favourite' do
++          subject.perform
++
++          expect(status.status_reactions.where(account: sender, name: '❤️')).to_not exist
++          expect(sender.favourited?(status)).to be true
++        end
++      end
+     end
+   end
+ end
+diff --git a/spec/lib/status_cache_hydrator_spec.rb b/spec/lib/status_cache_hydrator_spec.rb
+index 3eb781d..87bfefe 100644
+--- a/spec/lib/status_cache_hydrator_spec.rb
++++ b/spec/lib/status_cache_hydrator_spec.rb
+@@ -10,6 +10,12 @@ RSpec.describe StatusCacheHydrator do
+     let(:compare_to_hash) { InlineRenderer.render(status, account, :status) }
+ 
+     shared_examples 'shared behavior' do
++      it "hydrates the reaction count and the current viewer's own reaction" do
++        Fabricate(:status_reaction, account: account, status: status)
++        expect(subject).to include(reactions_count: 1, reactions: [a_hash_including(name: '👍', me: true)])
++        expect(described_class.new(status).hydrate(Fabricate(:account))).to include(reactions: [a_hash_including(me: false)])
++      end
++
+       context 'when handling a new status' do
+         let(:poll) { Fabricate(:poll) }
+         let(:status) { Fabricate(:status, poll: poll) }
+diff --git a/spec/lib/status_reaction_reach_finder_spec.rb b/spec/lib/status_reaction_reach_finder_spec.rb
+new file mode 100644
+index 0000000..fd084c9
+--- /dev/null
++++ b/spec/lib/status_reaction_reach_finder_spec.rb
+@@ -0,0 +1,75 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe StatusReactionReachFinder do
++  describe '#inboxes' do
++    subject(:inboxes) { described_class.new(reaction).inboxes }
++
++    let(:reacting_account) { Fabricate(:account, username: 'alice') }
++    let(:remote_author) { Fabricate(:account, username: 'bob', domain: 'remote.example', protocol: :activitypub, inbox_url: 'https://remote.example/users/bob/inbox', shared_inbox_url: 'https://remote.example/inbox') }
++    let(:remote_follower) { Fabricate(:account, username: 'carol', domain: 'follower.example', protocol: :activitypub, inbox_url: 'https://follower.example/users/carol/inbox', shared_inbox_url: 'https://follower.example/inbox') }
++    let(:visibility) { :public }
++    let(:status) { Fabricate(:status, account: remote_author, visibility: visibility, uri: 'https://remote.example/notes/1') }
++    let(:reaction) { Fabricate(:status_reaction, account: reacting_account, status: status) }
++
++    before do
++      remote_follower.follow!(reacting_account)
++    end
++
++    it 'includes the remote status author and the reacting account remote followers' do
++      expect(inboxes)
++        .to include('https://remote.example/users/bob/inbox')
++        .and include('https://follower.example/inbox')
++    end
++
++    context 'when the remote status author is also a follower using a shared inbox' do
++      before do
++        remote_author.follow!(reacting_account)
++      end
++
++      it 'uses the shared inbox and does not also include the personal inbox' do
++        expect(inboxes)
++          .to include('https://remote.example/inbox')
++          .and not_include('https://remote.example/users/bob/inbox')
++      end
++    end
++
++    context 'when the status is local' do
++      let(:status) { Fabricate(:status, account: reacting_account, visibility: visibility) }
++
++      it 'includes the reacting account remote followers only' do
++        expect(inboxes)
++          .to contain_exactly('https://follower.example/inbox')
++      end
++    end
++
++    context 'when the status has direct visibility' do
++      let(:visibility) { :direct }
++
++      it 'does not fan out to followers' do
++        expect(inboxes)
++          .to contain_exactly('https://remote.example/users/bob/inbox')
++      end
++    end
++
++    context 'when the status has limited visibility' do
++      let(:visibility) { :limited }
++
++      it 'does not fan out to followers' do
++        expect(inboxes)
++          .to contain_exactly('https://remote.example/users/bob/inbox')
++      end
++    end
++
++    context 'when the status has private visibility' do
++      let(:visibility) { :private }
++
++      it 'fans out to followers like the existing URI implementation' do
++        expect(inboxes)
++          .to include('https://remote.example/users/bob/inbox')
++          .and include('https://follower.example/inbox')
++      end
++    end
++  end
++end
+diff --git a/spec/mailers/notification_mailer_spec.rb b/spec/mailers/notification_mailer_spec.rb
+index 733cbaa..7168a39 100644
+--- a/spec/mailers/notification_mailer_spec.rb
++++ b/spec/mailers/notification_mailer_spec.rb
+@@ -123,6 +123,33 @@ RSpec.describe NotificationMailer do
+     it_behaves_like 'delivery without status'
+   end
+ 
++  describe 'reaction' do
++    let(:reaction) { StatusReaction.create!(account: sender, status: own_status, name: '👍') }
++    let(:notification) { Notification.create!(account: receiver.account, activity: reaction) }
++    let(:mail) { prepared_mailer_for(own_status.account).reaction }
++
++    it_behaves_like 'localized subject', 'notification_mailer.reaction.subject', name: 'bob'
++
++    it 'renders the email without exposing the reaction name' do
++      expect { mail.deliver }
++        .to send_email(
++          subject: 'bob reacted to your post'
++        )
++      expect(mail.text_part.body)
++        .to match('bob reacted to your post:')
++        .and match('The body of the own status')
++      expect(mail.text_part.body).to_not include('👍')
++      expect(mail.html_part.body).to_not include('👍')
++      expect(mail.html_part.body.decoded).to match(%r{/packs/assets/reaction-[^"/]+\.png})
++      expect(mail)
++        .to have_thread_headers
++        .and have_standard_headers('reaction').for(receiver)
++    end
++
++    it_behaves_like 'delivery to non functional user'
++    it_behaves_like 'delivery without status'
++  end
++
+   describe 'reblog' do
+     let(:reblog) { Status.create!(account: sender, reblog: own_status) }
+     let(:notification) { Notification.create!(account: receiver.account, activity: reblog) }
+diff --git a/spec/models/notification_spec.rb b/spec/models/notification_spec.rb
+index 08427a5..5a322d1 100644
+--- a/spec/models/notification_spec.rb
++++ b/spec/models/notification_spec.rb
+@@ -58,6 +58,25 @@ RSpec.describe Notification do
+     end
+   end
+ 
++  describe 'reaction notifications' do
++    let(:status) { Fabricate(:status) }
++    let(:reaction) { Fabricate(:status_reaction, status: status) }
++    let(:notification) { Fabricate(:notification, account: status.account, activity: reaction) }
++
++    it 'uses the reaction activity, target status, sender, and status group key', :aggregate_failures do
++      notification.set_group_key!
++
++      expect(notification.type).to eq(:reaction)
++      expect(notification.target_status).to eq(status)
++      expect(notification.from_account).to eq(reaction.account)
++      expect(notification.group_key).to start_with("reaction-#{status.id}-")
++    end
++
++    it 'is filterable and part of the baseline notification set' do
++      expect(described_class::PROPERTIES[:reaction]).to include(filterable: true, baseline: true)
++    end
++  end
++
+   describe 'Setting account from activity_type' do
+     context 'when activity_type is a Status' do
+       it 'sets the notification from_account correctly' do
+diff --git a/spec/models/status_reaction_spec.rb b/spec/models/status_reaction_spec.rb
+new file mode 100644
+index 0000000..41dd0c7
+--- /dev/null
++++ b/spec/models/status_reaction_spec.rb
+@@ -0,0 +1,52 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe StatusReaction do
++  let(:status) { Fabricate(:status) }
++
++  it 'normalizes text-presentation emoji before validation' do
++    reaction = Fabricate(:status_reaction, status: status, name: '❤')
++
++    expect(reaction.name).to eq('❤️')
++  end
++
++  it 'prevents a local account from adding a second reaction type' do
++    account = Fabricate(:account)
++    Fabricate(:status_reaction, status: status, account: account, name: '👍')
++
++    second_reaction = Fabricate.build(:status_reaction, status: status, account: account, name: '😂')
++
++    expect(second_reaction).to_not be_valid
++    expect(second_reaction.errors[:base]).to be_present
++  end
++
++  it 'allows a remote account to add multiple reaction types' do
++    account = Fabricate(:account, domain: 'remote.example', uri: 'https://remote.example/users/alice')
++    Fabricate(:status_reaction, status: status, account: account, name: '👍')
++
++    second_reaction = Fabricate.build(:status_reaction, status: status, account: account, name: '😂')
++
++    expect(second_reaction).to be_valid
++  end
++
++  it 'validates the same uniqueness contract as the database index' do
++    account = Fabricate(:account)
++    Fabricate(:status_reaction, status: status, account: account, name: '👍')
++
++    duplicate = Fabricate.build(:status_reaction, status: status, account: account, name: '👍')
++
++    expect(duplicate).to_not be_valid
++    expect(duplicate.errors[:name]).to be_present
++    expect { duplicate.save!(validate: false) }.to raise_error(ActiveRecord::RecordNotUnique)
++  end
++
++  it 'stores reactions against the original status when given a reblog' do
++    original_status = Fabricate(:status)
++    reblog = Fabricate(:status, reblog: original_status)
++
++    reaction = Fabricate(:status_reaction, status: reblog)
++
++    expect(reaction.status).to eq(original_status)
++  end
++end
+diff --git a/spec/requests/api/v1/statuses/reactions_spec.rb b/spec/requests/api/v1/statuses/reactions_spec.rb
+new file mode 100644
+index 0000000..f12181f
+--- /dev/null
++++ b/spec/requests/api/v1/statuses/reactions_spec.rb
+@@ -0,0 +1,165 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'Status reactions', :inline_jobs do
++  let(:user) { Fabricate(:user) }
++  let(:scopes) { 'write:favourites read:accounts' }
++  let(:token) { Fabricate(:accessible_access_token, resource_owner_id: user.id, scopes: scopes) }
++  let(:headers) { { 'Authorization' => "Bearer #{token.token}" } }
++  let(:status) { Fabricate(:status) }
++
++  describe 'POST /api/v1/statuses/:status_id/react/:id' do
++    subject do
++      post "/api/v1/statuses/#{status.id}/react/%F0%9F%91%8D", headers: headers
++    end
++
++    it_behaves_like 'forbidden for wrong scope', 'read read:favourites'
++
++    it 'creates a reaction and returns updated status JSON', :aggregate_failures do
++      subject
++
++      expect(response).to have_http_status(200)
++      expect(status.status_reactions.where(account: user.account, name: '👍')).to exist
++      expect(response.parsed_body).to include(
++        id: status.id.to_s,
++        reactions_count: 1,
++        reactions: include(a_hash_including(name: '👍', count: 1, me: true))
++      )
++    end
++
++    it 'normalizes text-presentation emoji' do
++      post "/api/v1/statuses/#{status.id}/react/%E2%9D%A4", headers: headers
++
++      expect(response).to have_http_status(200)
++      expect(status.status_reactions.where(account: user.account, name: '❤️')).to exist
++    end
++
++    context 'with a remote status and a remote custom emoji' do
++      let(:status) { Fabricate(:status, account: Fabricate(:account, domain: 'remote.example'), uri: 'https://remote.example/notes/1') }
++
++      it 'rejects the request before creating a reaction' do
++        expect do
++          post "/api/v1/statuses/#{status.id}/react/blob@other.example", headers: headers
++        end.to_not change(StatusReaction, :count)
++
++        expect(response).to have_http_status(422)
++      end
++    end
++
++    context 'when reacting to a reblog' do
++      let(:original_status) { Fabricate(:status) }
++      let(:status) { Fabricate(:status, reblog: original_status) }
++
++      it 'stores the reaction against the original status' do
++        subject
++
++        expect(original_status.status_reactions.where(account: user.account, name: '👍')).to exist
++        expect(status.status_reactions).to be_empty
++      end
++    end
++  end
++
++  describe 'POST /api/v1/statuses/:status_id/unreact/:id' do
++    subject do
++      post "/api/v1/statuses/#{status.id}/unreact/%F0%9F%91%8D", headers: headers
++    end
++
++    before do
++      Fabricate(:status_reaction, status: status, account: user.account)
++    end
++
++    it_behaves_like 'forbidden for wrong scope', 'read read:favourites'
++
++    it 'removes a reaction and returns optimistic status JSON', :aggregate_failures do
++      subject
++
++      expect(response).to have_http_status(200)
++      expect(status.status_reactions.where(account: user.account, name: '👍')).to_not exist
++      expect(response.parsed_body).to include(
++        id: status.id.to_s,
++        reactions_count: 0,
++        reactions: be_empty
++      )
++    end
++  end
++
++  describe 'GET /api/v1/statuses/:status_id/reactions' do
++    subject do
++      get "/api/v1/statuses/#{status.id}/reactions", headers: headers
++    end
++
++    let(:alice) { Fabricate(:account) }
++    let(:bob) { Fabricate(:account) }
++
++    before do
++      Fabricate(:status_reaction, status: status, account: alice)
++      Fabricate(:status_reaction, status: status, account: bob, name: '😂')
++    end
++
++    it_behaves_like 'forbidden for wrong scope', 'write write:favourites'
++
++    it 'returns paginated reaction rows with accounts' do
++      get "/api/v1/statuses/#{status.id}/reactions", headers: headers, params: { limit: 1 }
++
++      reaction = status.status_reactions.order(id: :desc).first
++
++      expect(response)
++        .to have_http_status(200)
++        .and include_pagination_headers(
++          prev: api_v1_status_reactions_url(limit: 1, since_id: reaction.id),
++          next: api_v1_status_reactions_url(limit: 1, max_id: reaction.id)
++        )
++      expect(response.parsed_body).to contain_exactly(
++        a_hash_including(id: reaction.id.to_s, account: a_hash_including(id: bob.id.to_s))
++      )
++    end
++
++    it 'filters by emoji' do
++      get "/api/v1/statuses/#{status.id}/reactions", headers: headers, params: { emoji: '😂' }
++
++      expect(response.parsed_body).to contain_exactly(
++        a_hash_including(account: a_hash_including(id: bob.id.to_s), name: '😂')
++      )
++    end
++
++    it 'normalizes the emoji filter' do
++      heart_reaction = Fabricate(:status_reaction, status: status, account: Fabricate(:account), name: '❤')
++
++      get "/api/v1/statuses/#{status.id}/reactions", headers: headers, params: { emoji: '❤' }
++
++      expect(response.parsed_body).to contain_exactly(
++        a_hash_including(id: heart_reaction.id.to_s, name: '❤️')
++      )
++    end
++
++    it 'does not return blocked accounts' do
++      user.account.block!(bob)
++
++      get "/api/v1/statuses/#{status.id}/reactions", headers: headers
++
++      expect(response.parsed_body).to contain_exactly(
++        a_hash_including(account: a_hash_including(id: alice.id.to_s), name: '👍')
++      )
++    end
++
++    it 'does not return muted accounts' do
++      user.account.mute!(bob)
++
++      subject
++
++      expect(response.parsed_body).to contain_exactly(
++        a_hash_including(account: a_hash_including(id: alice.id.to_s), name: '👍')
++      )
++    end
++
++    context 'without an oauth token' do
++      it 'returns public reaction rows' do
++        get "/api/v1/statuses/#{status.id}/reactions"
++
++        expect(response).to have_http_status(200)
++        expect(response.parsed_body.size).to eq 2
++      end
++    end
++  end
++end
+diff --git a/spec/requests/api/web/push_subscriptions_spec.rb b/spec/requests/api/web/push_subscriptions_spec.rb
+index 4f4b56b..34de50d 100644
+--- a/spec/requests/api/web/push_subscriptions_spec.rb
++++ b/spec/requests/api/web/push_subscriptions_spec.rb
+@@ -25,6 +25,7 @@ RSpec.describe 'API Web Push Subscriptions' do
+           follow: true,
+           follow_request: false,
+           favourite: false,
++          reaction: false,
+           reblog: true,
+           mention: false,
+           poll: true,
+diff --git a/spec/serializers/rest/instance_serializer_spec.rb b/spec/serializers/rest/instance_serializer_spec.rb
+index 3eefebf..c86b39f 100644
+--- a/spec/serializers/rest/instance_serializer_spec.rb
++++ b/spec/serializers/rest/instance_serializer_spec.rb
+@@ -40,5 +40,15 @@ RSpec.describe REST::InstanceSerializer do
+           )
+         )
+     end
++
++    it 'returns the reaction limit in the v2 configuration' do
++      expect(serialization.dig('configuration', 'reactions', 'max_reactions')).to eq(StatusReactionValidator::LIMIT)
++    end
++
++    it 'returns the reaction limit in the v1 configuration' do
++      legacy_serialization = serialized_record_json(record, REST::V1::InstanceSerializer)
++
++      expect(legacy_serialization.dig('configuration', 'reactions', 'max_reactions')).to eq(StatusReactionValidator::LIMIT)
++    end
+   end
+ end
+diff --git a/spec/serializers/rest/notification_group_serializer_spec.rb b/spec/serializers/rest/notification_group_serializer_spec.rb
+index bd9bbe0..77cc4c1 100644
+--- a/spec/serializers/rest/notification_group_serializer_spec.rb
++++ b/spec/serializers/rest/notification_group_serializer_spec.rb
+@@ -27,6 +27,38 @@ RSpec.describe REST::NotificationGroupSerializer do
+     end
+   end
+ 
++  context 'with a reaction notification' do
++    let(:reaction) { Fabricate(:status_reaction, status: Fabricate(:status, account: current_user.account), account: Fabricate(:account)) }
++    let(:notification) { Fabricate(:notification, type: :reaction, activity: reaction, account: current_user.account) }
++    let(:notification_group) do
++      NotificationGroup.new(
++        notification: notification,
++        group_key: 'reaction-1',
++        sample_accounts: [reaction.account],
++        notifications_count: notifications_count,
++        most_recent_notification_id: notification.id
++      )
++    end
++    let(:notifications_count) { 1 }
++
++    it 'includes the reaction for a single-notification group' do
++      expect(subject).to include(
++        'type' => 'reaction',
++        'status_id' => reaction.status_id.to_s,
++        'reaction' => include('name' => reaction.name)
++      )
++    end
++
++    context 'with multiple notifications in the group' do
++      let(:notifications_count) { 2 }
++
++      it 'omits an ambiguous reaction payload' do
++        expect(subject).to include('type' => 'reaction')
++        expect(subject).to_not have_key('reaction')
++      end
++    end
++  end
++
+   shared_examples 'with fallback notifications' do |type, fabricators|
+     let(:activities) { fabricators.map { |fabricator| Fabricate(fabricator) } }
+     let(:notifications) { activities.map { |activity| Fabricate(:notification, type:, activity:, account: current_user.account) } }
+diff --git a/spec/serializers/rest/notification_serializer_spec.rb b/spec/serializers/rest/notification_serializer_spec.rb
+index 377efdb..cda9599 100644
+--- a/spec/serializers/rest/notification_serializer_spec.rb
++++ b/spec/serializers/rest/notification_serializer_spec.rb
+@@ -27,6 +27,19 @@ RSpec.describe REST::NotificationSerializer do
+     end
+   end
+ 
++  context 'with a reaction notification' do
++    let(:reaction) { Fabricate(:status_reaction, status: Fabricate(:status, account: current_user.account), account: Fabricate(:account)) }
++    let(:notification) { Fabricate(:notification, type: :reaction, activity: reaction, account: current_user.account) }
++
++    it 'includes the target status and reaction payload' do
++      expect(subject).to include(
++        'type' => 'reaction',
++        'status' => include('id' => reaction.status_id.to_s),
++        'reaction' => include('name' => reaction.name)
++      )
++    end
++  end
++
+   shared_examples 'with fallback notifications' do |type, fabricator|
+     let(:notification) { Fabricate(:notification, type:, activity: Fabricate(fabricator), account: current_user.account) }
+ 
+diff --git a/spec/services/delete_account_service_spec.rb b/spec/services/delete_account_service_spec.rb
+index 925ae1a..c0b34de 100644
+--- a/spec/services/delete_account_service_spec.rb
++++ b/spec/services/delete_account_service_spec.rb
+@@ -71,6 +71,19 @@ RSpec.describe DeleteAccountService do
+     end
+   end
+ 
++  it 'subtracts every reaction left by a deleted remote account' do
++    actor = Fabricate(:account, domain: 'remote.example')
++    status = Fabricate(:status)
++    Fabricate(:status_reaction, account: actor, status: status)
++    Fabricate(:status_reaction, account: actor, status: status, name: '😂')
++    Fabricate(:status_reaction, status: status)
++
++    described_class.new.call(actor)
++
++    expect(status.reload.reactions_count).to eq(1)
++    expect(status.status_reactions.count).to eq(1)
++  end
++
+   describe 'ASSOCIATIONS_WITHOUT_SIDE_EFFECTS' do
+     it 'is a subset of ASSOCIATIONS_ON_PURGE' do
+       expect(described_class::ASSOCIATIONS_WITHOUT_SIDE_EFFECTS - described_class::ASSOCIATIONS_ON_PURGE).to eq []
+diff --git a/spec/services/react_service_spec.rb b/spec/services/react_service_spec.rb
+new file mode 100644
+index 0000000..45f2ab6
+--- /dev/null
++++ b/spec/services/react_service_spec.rb
+@@ -0,0 +1,39 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ReactService do
++  subject(:call) { described_class.new.call(reacting_account, status, '👍') }
++
++  let(:reacting_account) { Fabricate(:account, username: 'alice') }
++  let(:remote_author) { Fabricate(:account, username: 'bob', domain: 'remote.example', protocol: :activitypub, inbox_url: 'https://remote.example/users/bob/inbox') }
++  let(:remote_follower) { Fabricate(:account, username: 'carol', domain: 'follower.example', protocol: :activitypub, inbox_url: 'https://follower.example/users/carol/inbox', shared_inbox_url: 'https://follower.example/inbox') }
++  let(:status) { Fabricate(:status, account: remote_author, uri: 'https://remote.example/notes/1') }
++
++  before do
++    remote_follower.follow!(reacting_account)
++  end
++
++  it 'sends the local emoji description with a reaction to a remote status' do
++    emoji = Fabricate(:custom_emoji)
++    described_class.new.call(reacting_account, status, emoji.shortcode)
++
++    activity = JSON.parse(ActivityPub::DeliveryWorker.jobs.first.fetch('args').first)
++    expect(activity).to include('content' => ":#{emoji.shortcode}:", 'tag' => [a_hash_including('type' => 'Emoji', 'name' => ":#{emoji.shortcode}:", 'icon' => a_hash_including('url' => be_present))])
++  end
++
++  it 'does not deliver again when the same reaction is requested twice' do
++    described_class.new.call(reacting_account, status, '👍')
++    expect { call }.to_not change(ActivityPub::DeliveryWorker.jobs, :size)
++    expect(status.status_reactions.count).to eq(1)
++  end
++
++  it 'delivers the EmojiReact activity to reaction reach inboxes' do
++    call
++
++    expect(ActivityPub::DeliveryWorker.jobs.pluck('args')).to contain_exactly(
++      [match_json_values(type: 'EmojiReact', object: status.uri), reacting_account.id, 'https://remote.example/users/bob/inbox'],
++      [match_json_values(type: 'EmojiReact', object: status.uri), reacting_account.id, 'https://follower.example/inbox']
++    )
++  end
++end
+diff --git a/spec/services/unreact_service_spec.rb b/spec/services/unreact_service_spec.rb
+new file mode 100644
+index 0000000..6580192
+--- /dev/null
++++ b/spec/services/unreact_service_spec.rb
+@@ -0,0 +1,48 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe UnreactService do
++  subject(:call) { described_class.new.call(reacting_account, status, '👍') }
++
++  let(:reacting_account) { Fabricate(:account, username: 'alice') }
++  let(:remote_author) { Fabricate(:account, username: 'bob', domain: 'remote.example', protocol: :activitypub, inbox_url: 'https://remote.example/users/bob/inbox') }
++  let(:remote_follower) { Fabricate(:account, username: 'carol', domain: 'follower.example', protocol: :activitypub, inbox_url: 'https://follower.example/users/carol/inbox', shared_inbox_url: 'https://follower.example/inbox') }
++  let(:status) { Fabricate(:status, account: remote_author, uri: 'https://remote.example/notes/1') }
++
++  before do
++    Fabricate(:status_reaction, account: reacting_account, status: status)
++    remote_follower.follow!(reacting_account)
++  end
++
++  it 'delivers the Undo activity to reaction reach inboxes' do
++    call
++
++    expect(ActivityPub::DeliveryWorker.jobs.pluck('args')).to contain_exactly(
++      [match_json_values(type: 'Undo'), reacting_account.id, 'https://remote.example/users/bob/inbox'],
++      [match_json_values(type: 'Undo'), reacting_account.id, 'https://follower.example/inbox']
++    )
++  end
++
++  it 'leaves a replacement reaction intact when retrying an earlier removal' do
++    previous_id = status.status_reactions.sole.id
++    call
++    replacement = Fabricate(:status_reaction, account: reacting_account, status: status)
++
++    UnreactWorker.new.perform(reacting_account.id, status.id, '👍', previous_id)
++
++    expect(status.status_reactions.sole).to eq(replacement)
++  end
++
++  context 'when given a reblog' do
++    subject(:call) { described_class.new.call(reacting_account, reblog, '👍') }
++
++    let(:reblog) { Fabricate(:status, reblog: status) }
++
++    it 'removes the reaction from the original status' do
++      call
++
++      expect(status.status_reactions.where(account: reacting_account, name: '👍')).to_not exist
++    end
++  end
++end
+diff --git a/spec/workers/web/push_notification_worker_spec.rb b/spec/workers/web/push_notification_worker_spec.rb
+index ddcebb6..cd79c6c 100644
+--- a/spec/workers/web/push_notification_worker_spec.rb
++++ b/spec/workers/web/push_notification_worker_spec.rb
+@@ -67,6 +67,19 @@ RSpec.describe Web::PushNotificationWorker do
+         .to have_been_made
+     end
+ 
++    it 'delivers reaction notifications through the existing push path' do
++      status = Fabricate(:status, account: user.account)
++      reaction = Fabricate(:status_reaction, status: status, account: Fabricate(:account))
++      reaction_notification = Fabricate(:notification, account: user.account, activity: reaction)
++      subscription = Fabricate(:web_push_subscription, user_id: user.id, key_p256dh: p256dh, key_auth: auth, endpoint: endpoint, data: { alerts: { reaction: true } })
++      allow(Webpush::Legacy::Encryption).to receive(:encrypt).and_return(legacy_payload)
++
++      subject.perform(subscription.id, reaction_notification.id)
++
++      expect(legacy_web_push_endpoint_request)
++        .to have_been_made
++    end
++
+     # We allow subject stub to encrypt the same input than the RFC8291 example
+     # rubocop:disable-next RSpec/SubjectStub
+     it 'Standard push calls the relevant service with the standard headers' do
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sat, 5 Dec 2026 22:14:33 +0900
+Subject: [PATCH 2/2] Fix reaction visibility, emoji cleanup, and anonymous
+ timeline queries
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/api/v1/statuses/reactions_controller.rb b/app/controllers/api/v1/statuses/reactions_controller.rb
+index 75c885f..8af93cc 100644
+--- a/app/controllers/api/v1/statuses/reactions_controller.rb
++++ b/app/controllers/api/v1/statuses/reactions_controller.rb
+@@ -32,6 +32,7 @@ class Api::V1::Statuses::ReactionsController < Api::V1::Statuses::BaseController
+       count = [@status.reactions_count - 1, 0].max
+       reactions = select_reactions.where.not(id: react.id)
+       UnreactWorker.perform_async(current_account.id, @status.id, emoji, react.id)
++      return head 204 unless policy(@status).show?
+     else
+       @status = proper_status
+       count = @status.reactions_count
+diff --git a/app/models/custom_emoji.rb b/app/models/custom_emoji.rb
+index fc14375..76f7726 100644
+--- a/app/models/custom_emoji.rb
++++ b/app/models/custom_emoji.rb
+@@ -59,6 +59,7 @@ class CustomEmoji < ApplicationRecord
+ 
+   remotable_attachment :image, LIMIT
+ 
++  before_destroy :destroy_status_reactions
+   after_commit :remove_entity_cache
+ 
+   def local?
+@@ -101,6 +102,13 @@ class CustomEmoji < ApplicationRecord
+ 
+   private
+ 
++  def destroy_status_reactions
++    # Block new foreign key references while draining reactions in batches.
++    return unless self.class.where(id: id).lock.pick(:id)
++
++    StatusReaction.where(custom_emoji_id: id).lock.find_each(&:destroy!)
++  end
++
+   def remove_entity_cache
+     Rails.cache.delete(EntityCache.instance.to_key(:emoji, shortcode, domain))
+   end
+diff --git a/app/models/notification.rb b/app/models/notification.rb
+index cd07aae..e21e883 100644
+--- a/app/models/notification.rb
++++ b/app/models/notification.rb
+@@ -148,6 +148,8 @@ class Notification < ApplicationRecord
+ 
+   validates :type, inclusion: { in: TYPES }
+ 
++  validate :reaction_still_exists, on: :create, if: -> { type == :reaction }
++
+   scope :without_suspended, -> { joins(:from_account).merge(Account.without_suspended) }
+ 
+   def type
+@@ -249,6 +251,11 @@ class Notification < ApplicationRecord
+ 
+   private
+ 
++  def reaction_still_exists
++    # A queued notification may race with deletion of its reaction.
++    errors.add(:activity, :blank) unless StatusReaction.where(id: activity_id).lock('FOR KEY SHARE').pick(:id)
++  end
++
+   def set_from_account
+     return unless new_record?
+ 
+diff --git a/app/presenters/status_relationships_presenter.rb b/app/presenters/status_relationships_presenter.rb
+index 9c05762..1f981c8 100644
+--- a/app/presenters/status_relationships_presenter.rb
++++ b/app/presenters/status_relationships_presenter.rb
+@@ -13,12 +13,15 @@ class StatusRelationshipsPresenter
+     # basically never outlives the statuses collection it is passed
+     @statuses = statuses
+ 
++    statuses = statuses.compact
++    status_ids = statuses.flat_map { |s| [s.id, s.reblog_of_id, s.proper.quote&.quoted_status_id] }.uniq.compact
++    @reactions_map = build_reactions_map(status_ids, current_account_id).merge(options[:reactions_map] || {})
++
+     if current_account_id.nil?
+       @preloaded_account_relations = {}
+       @filters_map     = {}
+       @reblogs_map     = {}
+       @favourites_map  = {}
+-      @reactions_map   = {}
+       @bookmarks_map   = {}
+       @mutes_map       = {}
+       @pins_map        = {}
+@@ -26,15 +29,12 @@ class StatusRelationshipsPresenter
+     else
+       @preloaded_account_relations = nil
+ 
+-      statuses            = statuses.compact
+-      status_ids          = statuses.flat_map { |s| [s.id, s.reblog_of_id, s.proper.quote&.quoted_status_id] }.uniq.compact
+       conversation_ids    = statuses.flat_map { |s| [s.proper.conversation_id, s.proper.quote&.quoted_status&.conversation_id] }.uniq.compact
+       pinnable_status_ids = statuses.flat_map { |s| [s.proper, s.proper.quote&.quoted_status] }.compact.filter_map { |s| s.id if s.account_id == current_account_id && PINNABLE_VISIBILITIES.include?(s.visibility) }
+ 
+       @filters_map     = build_filters_map(statuses.flat_map { |s| [s, s.proper.quote&.quoted_status] }.compact.uniq, current_account_id).merge(options[:filters_map] || {})
+       @reblogs_map     = Status.reblogs_map(status_ids, current_account_id).merge(options[:reblogs_map] || {})
+       @favourites_map  = Status.favourites_map(status_ids, current_account_id).merge(options[:favourites_map] || {})
+-      @reactions_map   = build_reactions_map(status_ids, current_account_id).merge(options[:reactions_map] || {})
+       @bookmarks_map   = Status.bookmarks_map(status_ids, current_account_id).merge(options[:bookmarks_map] || {})
+       @mutes_map       = Status.mutes_map(conversation_ids, current_account_id).merge(options[:mutes_map] || {})
+       @pins_map        = Status.pins_map(pinnable_status_ids, current_account_id).merge(options[:pins_map] || {})
+diff --git a/app/serializers/rest/status_serializer.rb b/app/serializers/rest/status_serializer.rb
+index c3592d4..71a40fc 100644
+--- a/app/serializers/rest/status_serializer.rb
++++ b/app/serializers/rest/status_serializer.rb
+@@ -173,7 +173,7 @@ class REST::StatusSerializer < ActiveModel::Serializer
+   end
+ 
+   def reactions
+-    if relationships && current_user?
++    if relationships
+       relationships.reactions_map[object.id] || []
+     else
+       object.reactions(current_user&.account&.id)
+diff --git a/spec/models/custom_emoji_spec.rb b/spec/models/custom_emoji_spec.rb
+index ab757d3..4430b85 100644
+--- a/spec/models/custom_emoji_spec.rb
++++ b/spec/models/custom_emoji_spec.rb
+@@ -3,6 +3,40 @@
+ require 'rails_helper'
+ 
+ RSpec.describe CustomEmoji, :attachment_processing do
++  describe '#destroy!' do
++    it 'removes only reactions using the deleted emoji and their notifications' do
++      emoji = Fabricate(:custom_emoji)
++      other_emoji = Fabricate(:custom_emoji, shortcode: emoji.shortcode, domain: 'remote.example')
++      status = Fabricate(:status)
++      other_status = Fabricate(:status)
++      reactions = [status, status, other_status].map do |target|
++        Fabricate(:status_reaction, status: target, name: emoji.shortcode, custom_emoji: emoji)
++      end
++      survivor = Fabricate(:status_reaction, status: status, name: other_emoji.shortcode, custom_emoji: other_emoji)
++      (reactions + [survivor]).each do |reaction|
++        Fabricate(:notification, account: reaction.status.account, activity: reaction, type: :reaction)
++      end
++
++      expect { emoji.destroy! }
++        .to change { status.reload.reactions_count }.from(3).to(1)
++        .and change { other_status.reload.reactions_count }.from(1).to(0)
++      expect(StatusReaction.where(status: [status, other_status])).to contain_exactly(survivor)
++      expect(Notification.where(activity: reactions)).to be_empty
++      expect(Notification.where(activity: survivor)).to exist
++    end
++
++    it 'rejects a late notification for a reaction loaded before emoji deletion' do
++      emoji = Fabricate(:custom_emoji)
++      reaction = Fabricate(:status_reaction, name: emoji.shortcode, custom_emoji: emoji)
++      notification = Fabricate.build(:notification, account: reaction.status.account, activity: reaction, type: :reaction)
++
++      emoji.destroy!
++
++      expect(notification.save).to be(false)
++      expect(notification.errors[:activity]).to be_present
++    end
++  end
++
+   describe '#search' do
+     subject { described_class.search(search_term) }
+ 
+diff --git a/spec/requests/api/v1/statuses/reactions_spec.rb b/spec/requests/api/v1/statuses/reactions_spec.rb
+index f12181f..015c024 100644
+--- a/spec/requests/api/v1/statuses/reactions_spec.rb
++++ b/spec/requests/api/v1/statuses/reactions_spec.rb
+@@ -71,6 +71,24 @@ RSpec.describe 'Status reactions', :inline_jobs do
+ 
+     it_behaves_like 'forbidden for wrong scope', 'read read:favourites'
+ 
++    context 'when the user no longer follows the author of a private status' do
++      let(:status) { Fabricate(:status, visibility: :private) }
++
++      it 'accepts withdrawal without returning the status, then hides the status on retry' do
++        user.account.follow!(status.account)
++        user.account.unfollow!(status.account)
++
++        subject
++
++        expect(response).to have_http_status(204)
++        expect(response.body).to be_empty
++        expect(status.status_reactions.where(account: user.account)).to_not exist
++
++        post "/api/v1/statuses/#{status.id}/unreact/%F0%9F%91%8D", headers: headers
++        expect(response).to have_http_status(404)
++      end
++    end
++
+     it 'removes a reaction and returns optimistic status JSON', :aggregate_failures do
+       subject
+ 
+diff --git a/spec/requests/api/v1/timelines/public_spec.rb b/spec/requests/api/v1/timelines/public_spec.rb
+index 5ae9f76..261847a 100644
+--- a/spec/requests/api/v1/timelines/public_spec.rb
++++ b/spec/requests/api/v1/timelines/public_spec.rb
+@@ -46,6 +46,32 @@ RSpec.describe 'Public' do
+         let(:headers) { {} }
+ 
+         it_behaves_like 'a successful request to the public timeline'
++
++        it 'loads emoji counts for the page in one query without viewer or account details' do
++          Fabricate.times(2, :status_reaction, status: local_status, name: '👍')
++          Fabricate(:status_reaction, status: remote_status, name: '😂')
++
++          queries = capture_notifications('sql.active_record') { subject }
++
++          expect(queries.reject { |event| event.payload[:cached] }.count { |event| event.payload[:sql].match?(/FROM "status_reactions".*GROUP BY/i) }).to eq(1)
++          statuses = response.parsed_body.index_by { |status| status[:id] }
++          expect(statuses.fetch(local_status.id.to_s)[:reactions]).to contain_exactly({ 'name' => '👍', 'count' => 2 })
++          expect(statuses.fetch(remote_status.id.to_s)[:reactions]).to contain_exactly({ 'name' => '😂', 'count' => 1 })
++          expect(statuses.fetch(media_status.id.to_s)[:reactions]).to be_empty
++        end
++
++        it 'omits the quoted status and its reactions when the quote is not publicly readable' do
++          private_status = Fabricate(:status, account: local_status.account, visibility: :private)
++          Fabricate(:quote, status: local_status, quoted_status: private_status, state: :accepted)
++          Fabricate(:status_reaction, status: private_status, name: '😂')
++
++          subject
++
++          status = response.parsed_body.find { |entry| entry[:id] == local_status.id.to_s }
++          expect(status[:quote]).to include('state' => 'unauthorized', 'quoted_status' => nil)
++          expect(status[:reactions]).to be_empty
++          expect(response.parsed_body.pluck(:id)).to_not include(private_status.id.to_s)
++        end
+       end
+ 
+       context 'with local param' do

@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Tue, 8 Dec 2026 00:48:16 +0900
+Subject: [PATCH] Format Korean reaction counts
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/locales/custom/status-reactions/ko.json b/app/javascript/mastodon/locales/custom/status-reactions/ko.json
+index 4b971c9..2fdd1e0 100644
+--- a/app/javascript/mastodon/locales/custom/status-reactions/ko.json
++++ b/app/javascript/mastodon/locales/custom/status-reactions/ko.json
+@@ -6,7 +6,7 @@
+   "notifications.column_settings.reaction": "반응:",
+   "notifications.filter.reactions": "반응",
+   "status.add_reaction": "반응 추가",
+-  "status.reactions_count": "{count, plural, other {{counter}}} 반응",
++  "status.reactions_count": "{count, plural, other {반응 {counter}개}}",
+   "status.reactions_load_error": "반응을 불러오지 못했습니다. 새로고침해 주세요.",
+   "status.reactions_title": "게시물 반응",
+   "status.remove_reaction": "반응 취소",

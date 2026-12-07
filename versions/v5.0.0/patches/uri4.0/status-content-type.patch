@@ -1,0 +1,1084 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 13 Aug 2026 04:14:20 +0900
+Subject: [PATCH] Support content types for statuses and edits
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/api/v1/statuses_controller.rb b/app/controllers/api/v1/statuses_controller.rb
+index d3f742d..8db0fa7 100644
+--- a/app/controllers/api/v1/statuses_controller.rb
++++ b/app/controllers/api/v1/statuses_controller.rb
+@@ -36,6 +36,7 @@ class Api::V1::StatusesController < Api::BaseController
+       quote_approval_policy: quote_approval_policy,
+       media_ids: status_params[:media_ids],
+       sensitive: status_params[:sensitive],
++      content_type: status_params[:content_type],
+       spoiler_text: status_params[:spoiler_text],
+       visibility: status_params[:visibility],
+       language: status_params[:language],
+@@ -66,6 +67,7 @@ class Api::V1::StatusesController < Api::BaseController
+       poll: status_params[:poll],
+     }
+ 
++    update_options[:content_type] = status_params[:content_type] if status_params.key?(:content_type)
+     update_options[:quote_approval_policy] = quote_approval_policy if status_params[:quote_approval_policy].present?
+ 
+     UpdateStatusService.new.call(@status, current_account.id, update_options)
+@@ -137,6 +139,7 @@ class Api::V1::StatusesController < Api::BaseController
+       :quoted_status_id,
+       :quote_approval_policy,
+       :sensitive,
++      :content_type,
+       :spoiler_text,
+       :visibility,
+       :language,
+diff --git a/app/helpers/formatting_helper.rb b/app/helpers/formatting_helper.rb
+index 68aad4f..ca22a71 100644
+--- a/app/helpers/formatting_helper.rb
++++ b/app/helpers/formatting_helper.rb
+@@ -22,14 +22,20 @@ module FormattingHelper
+   end
+ 
+   def extract_status_plain_text(status)
+-    PlainTextFormatter.new(status.text, status.local?).to_s
++    if HtmlAwareFormatter.registered?(status.content_type)
++      html = HtmlAwareFormatter.new(status.text, status.local?, content_type: status.content_type).to_s
++      PlainTextFormatter.new(html, false, formatted: true).to_s
++    else
++      PlainTextFormatter.new(status.text, status.local?).to_s
++    end
+   end
+   module_function :extract_status_plain_text
+ 
+-  def status_content_format(status)
++  def status_content_format(status, **options)
+     quoted_status = status.quote&.quoted_status if status.local?
++    defaults = { preloaded_accounts: [status.account] + (status.respond_to?(:active_mentions) ? status.active_mentions.map(&:account) : []), quoted_status: quoted_status, content_type: status.effective_content_type }
+ 
+-    html_aware_format(status.text, status.local?, preloaded_accounts: [status.account] + (status.respond_to?(:active_mentions) ? status.active_mentions.map(&:account) : []), quoted_status: quoted_status)
++    html_aware_format(status.text, status.local?, defaults.merge(options))
+   end
+ 
+   def rss_status_content_format(status)
+diff --git a/app/javascript/mastodon/api_types/statuses.ts b/app/javascript/mastodon/api_types/statuses.ts
+index a60698b..ff9b38b 100644
+--- a/app/javascript/mastodon/api_types/statuses.ts
++++ b/app/javascript/mastodon/api_types/statuses.ts
+@@ -108,6 +108,7 @@ export interface ApiStatusJSON {
+   filtered?: ApiFilterResultJSON[];
+   content?: string;
+   text?: string;
++  content_type?: string;
+ 
+   reblog?: ApiStatusJSON;
+   application?: ApiStatusApplicationJSON;
+@@ -134,6 +135,7 @@ export interface ApiStatusSourceJSON {
+   id: string;
+   text: string;
+   spoiler_text: string;
++  content_type: string;
+ }
+ 
+ export interface ApiStatusTranslationJSON {
+diff --git a/app/lib/activitypub/activity/create.rb b/app/lib/activitypub/activity/create.rb
+index a68de52..476fe59 100644
+--- a/app/lib/activitypub/activity/create.rb
++++ b/app/lib/activitypub/activity/create.rb
+@@ -106,6 +106,7 @@ class ActivityPub::Activity::Create < ActivityPub::Activity
+       url: @status_parser.url || @status_parser.uri,
+       account: @account,
+       text: @status_parser.processed_text,
++      content_type: @status_parser.content_type,
+       language: @status_parser.language,
+       spoiler_text: @status_parser.processed_spoiler_text,
+       created_at: @status_parser.created_at,
+diff --git a/app/lib/activitypub/parser/status_parser.rb b/app/lib/activitypub/parser/status_parser.rb
+index fc332f5..1418d22 100644
+--- a/app/lib/activitypub/parser/status_parser.rb
++++ b/app/lib/activitypub/parser/status_parser.rb
+@@ -38,7 +38,9 @@ class ActivityPub::Parser::StatusParser
+   end
+ 
+   def text
+-    if @object['content'].present?
++    if source
++      source['content']
++    elsif @object['content'].present?
+       @object['content']
+     elsif content_language_map?
+       @object['contentMap'].values.first
+@@ -135,6 +137,10 @@ class ActivityPub::Parser::StatusParser
+     flags
+   end
+ 
++  def content_type
++    source&.fetch('mediaType')
++  end
++
+   def quote?
+     %w(quote _misskey_quote quoteUrl quoteUri).any? { |key| @object[key].present? }
+   end
+@@ -216,4 +222,12 @@ class ActivityPub::Parser::StatusParser
+   def name_language_map?
+     @object['nameMap'].is_a?(Hash) && !@object['nameMap'].empty?
+   end
++
++  def source
++    candidate = @object['source']
++    return if converted_object_type? || !candidate.is_a?(Hash)
++    return unless Rails.configuration.x.status_formatters.key?(candidate['mediaType']) && candidate['content'].is_a?(String)
++
++    candidate
++  end
+ end
+diff --git a/app/lib/html_aware_formatter.rb b/app/lib/html_aware_formatter.rb
+index 303e4a1..0b8d60c 100644
+--- a/app/lib/html_aware_formatter.rb
++++ b/app/lib/html_aware_formatter.rb
+@@ -14,8 +14,25 @@ class HtmlAwareFormatter
+     @options = options
+   end
+ 
++  def self.registered?(content_type)
++    Rails.configuration.x.status_formatters.key?(content_type)
++  end
++
++  def self.entities(text, content_type)
++    formatter = formatter_for(content_type)
++    formatter.entities(text) if formatter.respond_to?(:entities)
++  end
++
++  def self.formatter_for(content_type)
++    Rails.configuration.x.status_formatters[content_type]&.constantize
++  end
++
+   def to_s
+-    if local?
++    formatter = self.class.formatter_for(options[:content_type])
++
++    if formatter
++      formatter.new(text, options).to_s
++    elsif local?
+       linkify
+     else
+       reformat.html_safe # rubocop:disable Rails/OutputSafety
+diff --git a/app/lib/plain_text_formatter.rb b/app/lib/plain_text_formatter.rb
+index 65ae327..fecf466 100644
+--- a/app/lib/plain_text_formatter.rb
++++ b/app/lib/plain_text_formatter.rb
+@@ -3,13 +3,16 @@
+ class PlainTextFormatter
+   NEWLINE_TAGS_RE = %r{(<br />|<br>|</p>)+}i
+ 
++  FORMATTED_NEWLINE_TAGS_RE = %r{(<br />|<br>|</(?:p|li|pre|h[1-6]|blockquote)>)+}i
++
+   attr_reader :text, :local
+ 
+   alias local? local
+ 
+-  def initialize(text, local)
+-    @text  = text
++  def initialize(text, local, formatted: false)
++    @text = text
+     @local = local
++    @formatted = formatted
+   end
+ 
+   def to_s
+@@ -34,6 +37,7 @@ class PlainTextFormatter
+   private
+ 
+   def insert_newlines
+-    text.gsub(NEWLINE_TAGS_RE) { |match| "#{match}\n" }
++    tags = @formatted ? FORMATTED_NEWLINE_TAGS_RE : NEWLINE_TAGS_RE
++    text.gsub(tags) { |match| "#{match}\n" }
+   end
+ end
+diff --git a/app/models/concerns/status/snapshot_concern.rb b/app/models/concerns/status/snapshot_concern.rb
+index 269545c..e63680c 100644
+--- a/app/models/concerns/status/snapshot_concern.rb
++++ b/app/models/concerns/status/snapshot_concern.rb
+@@ -18,6 +18,7 @@ module Status::SnapshotConcern
+     StatusEdit.new(
+       status_id: id,
+       text: text,
++      content_type: content_type,
+       spoiler_text: spoiler_text,
+       sensitive: sensitive,
+       ordered_media_attachment_ids: ordered_media_attachment_ids&.dup || media_attachments.pluck(:id),
+diff --git a/app/models/status.rb b/app/models/status.rb
+index d670cfb..7b4e760 100644
+--- a/app/models/status.rb
++++ b/app/models/status.rb
+@@ -5,6 +5,7 @@
+ # Table name: statuses
+ #
+ #  id                           :bigint(8)        not null, primary key
++#  content_type                 :string
+ #  deleted_at                   :datetime
+ #  edited_at                    :datetime
+ #  fetched_replies_at           :datetime
+@@ -60,6 +61,10 @@ class Status < ApplicationRecord
+   ].freeze
+ 
+   MEDIA_ATTACHMENTS_LIMIT = 4
++  CONTENT_TYPE_PLAIN = 'text/plain'
++  def self.supported_content_types
++    [CONTENT_TYPE_PLAIN, *Rails.configuration.x.status_formatters.keys]
++  end
+ 
+   rate_limit by: :account, family: :statuses
+ 
+@@ -119,6 +124,7 @@ class Status < ApplicationRecord
+ 
+   validates :uri, uniqueness: true, presence: true, unless: :local?
+   validates :text, presence: true, unless: -> { with_media? || reblog? || with_quote? }
++  validates :content_type, inclusion: { in: ->(_) { Status.supported_content_types }, allow_nil: true }, if: :will_save_change_to_content_type?
+   validates_with StatusLengthValidator
+   validates_with DisallowedHashtagsValidator
+   validates :reblog, uniqueness: { scope: :account }, if: :reblog?
+@@ -164,6 +170,7 @@ class Status < ApplicationRecord
+   after_create_commit :update_statistics, if: :local?
+ 
+   before_validation :prepare_contents, if: :local?
++  before_validation :normalize_content_type
+   before_validation :set_reblog
+   before_validation :set_conversation
+   before_validation :set_local
+@@ -199,6 +206,10 @@ class Status < ApplicationRecord
+     ActivityPub::TagManager.instance.uri_for(self)
+   end
+ 
++  def effective_content_type
++    content_type.presence || CONTENT_TYPE_PLAIN
++  end
++
+   def reply?
+     !in_reply_to_id.nil? || attributes['reply']
+   end
+@@ -427,7 +438,7 @@ class Status < ApplicationRecord
+   end
+ 
+   def prepare_contents
+-    text&.strip!
++    text&.strip! unless HtmlAwareFormatter.registered?(content_type)
+     spoiler_text&.strip!
+   end
+ 
+@@ -470,6 +481,10 @@ class Status < ApplicationRecord
+     self.local = account.local?
+   end
+ 
++  def normalize_content_type
++    self.content_type = nil if content_type.blank?
++  end
++
+   def update_statistics
+     return unless distributable?
+ 
+diff --git a/app/models/status_edit.rb b/app/models/status_edit.rb
+index 8dfa05b..1be7380 100644
+--- a/app/models/status_edit.rb
++++ b/app/models/status_edit.rb
+@@ -5,6 +5,7 @@
+ # Table name: status_edits
+ #
+ #  id                           :bigint(8)        not null, primary key
++#  content_type                 :string
+ #  media_descriptions           :text             is an Array
+ #  ordered_media_attachment_ids :bigint(8)        is an Array
+ #  poll_options                 :string           is an Array
+@@ -99,6 +100,10 @@ class StatusEdit < ApplicationRecord
+     self
+   end
+ 
++  def effective_content_type
++    content_type.presence || Status::CONTENT_TYPE_PLAIN
++  end
++
+   def reblog?
+     false
+   end
+diff --git a/app/serializers/activitypub/note_serializer.rb b/app/serializers/activitypub/note_serializer.rb
+index 225458c..030761b 100644
+--- a/app/serializers/activitypub/note_serializer.rb
++++ b/app/serializers/activitypub/note_serializer.rb
+@@ -14,6 +14,7 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+ 
+   attribute :content
+   attribute :content_map, if: :language?
++  attribute :source, if: :formatted_source?
+   attribute :updated, if: :edited?
+ 
+   has_many :virtual_attachments, key: :attachment
+@@ -58,6 +59,13 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+     { object.language => content }
+   end
+ 
++  def source
++    {
++      content: object.text,
++      mediaType: object.effective_content_type,
++    }
++  end
++
+   def replies
+     replies = object.self_replies(5).pluck(:id, :uri)
+     last_id = replies.last&.first
+@@ -94,6 +102,10 @@ class ActivityPub::NoteSerializer < ActivityPub::Serializer
+     object.language.present?
+   end
+ 
++  def formatted_source?
++    Rails.configuration.x.status_formatters.key?(object.effective_content_type)
++  end
++
+   delegate :edited?, to: :object
+ 
+   def in_reply_to
+diff --git a/app/serializers/rest/status_serializer.rb b/app/serializers/rest/status_serializer.rb
+index c06cdc1..de389f4 100644
+--- a/app/serializers/rest/status_serializer.rb
++++ b/app/serializers/rest/status_serializer.rb
+@@ -19,6 +19,7 @@ class REST::StatusSerializer < ActiveModel::Serializer
+ 
+   attribute :content, unless: :source_requested?
+   attribute :text, if: :source_requested?
++  attribute :content_type, if: :source_requested?
+ 
+   belongs_to :reblog, serializer: REST::StatusSerializer
+   belongs_to :application, if: :show_application?
+@@ -88,6 +89,10 @@ class REST::StatusSerializer < ActiveModel::Serializer
+     status_content_format(object)
+   end
+ 
++  def content_type
++    object.effective_content_type
++  end
++
+   def url
+     ActivityPub::TagManager.instance.url_for(object)
+   end
+diff --git a/app/serializers/rest/status_source_serializer.rb b/app/serializers/rest/status_source_serializer.rb
+index cd3c740..5e241f2 100644
+--- a/app/serializers/rest/status_source_serializer.rb
++++ b/app/serializers/rest/status_source_serializer.rb
+@@ -1,9 +1,13 @@
+ # frozen_string_literal: true
+ 
+ class REST::StatusSourceSerializer < ActiveModel::Serializer
+-  attributes :id, :text, :spoiler_text
++  attributes :id, :text, :spoiler_text, :content_type
+ 
+   def id
+     object.id.to_s
+   end
++
++  def content_type
++    object.effective_content_type
++  end
+ end
+diff --git a/app/services/activitypub/process_status_update_service.rb b/app/services/activitypub/process_status_update_service.rb
+index 7477b4b..c1832d2 100644
+--- a/app/services/activitypub/process_status_update_service.rb
++++ b/app/services/activitypub/process_status_update_service.rb
+@@ -181,11 +181,12 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+ 
+   def update_immediate_attributes!
+     @status.text         = @status_parser.processed_text
++    @status.content_type = @status_parser.content_type
+     @status.spoiler_text = @status_parser.processed_spoiler_text
+     @status.sensitive    = @account.sensitized? || @status_parser.sensitive || false
+     @status.language     = @status_parser.language
+ 
+-    @significant_changes = text_significantly_changed? || @status.spoiler_text_changed? || @media_attachments_changed || @poll_changed || @quote_changed
++    @significant_changes = text_significantly_changed? || @status.content_type_changed? || @status.spoiler_text_changed? || @media_attachments_changed || @poll_changed || @quote_changed
+ 
+     @status.edited_at = @status_parser.edited_at if significant_changes?
+ 
+@@ -437,6 +438,8 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+   def text_significantly_changed?
+     return false unless @status.text_changed?
+ 
++    return true if HtmlAwareFormatter.registered?(@status.content_type)
++
+     old, new = @status.text_change
+     HtmlAwareFormatter.new(old, false).to_s != HtmlAwareFormatter.new(new, false).to_s
+   end
+diff --git a/app/services/fetch_link_card_service.rb b/app/services/fetch_link_card_service.rb
+index 10419f8..18fcee5 100644
+--- a/app/services/fetch_link_card_service.rb
++++ b/app/services/fetch_link_card_service.rb
+@@ -3,6 +3,7 @@
+ class FetchLinkCardService < BaseService
+   include Redisable
+   include Lockable
++  include FormattingHelper
+ 
+   def call(status, original_url = nil)
+     @status       = status
+@@ -66,7 +67,8 @@ class FetchLinkCardService < BaseService
+   end
+ 
+   def parse_urls
+-    urls = if @status.local?
++    registered_format = HtmlAwareFormatter.registered?(@status.content_type)
++    urls = if @status.local? && !registered_format
+              # extract_entities_with_indices runs the URL match alongside
+              # the mention match and resolves overlap, so something like
+              # "@bob@example.com" yields a mention, not a URL.
+@@ -74,7 +76,8 @@ class FetchLinkCardService < BaseService
+                Addressable::URI.parse(entity[:url]).normalize if entity[:url]
+              end
+            else
+-             document = Nokogiri::HTML5(@status.text)
++             content = registered_format ? status_content_format(@status, quoted_status: nil) : @status.text
++             document = Nokogiri::HTML5(content)
+              links = document.css('a')
+ 
+              links.filter_map { |a| Addressable::URI.parse(a['href']) unless skip_link?(a) }.filter_map(&:normalize)
+diff --git a/app/services/post_status_service.rb b/app/services/post_status_service.rb
+index fce7b6d..7c7d0d9 100644
+--- a/app/services/post_status_service.rb
++++ b/app/services/post_status_service.rb
+@@ -37,6 +37,7 @@ class PostStatusService < BaseService
+   # @option [Status] :quoted_status Optional status to quote
+   # @option [String] :quote_approval_policy Approval policy for quotes, one of `public`, `followers` or `nobody`
+   # @option [Boolean] :sensitive
++  # @option [String] :content_type
+   # @option [String] :visibility
+   # @option [String] :spoiler_text
+   # @option [String] :language
+@@ -59,6 +60,7 @@ class PostStatusService < BaseService
+ 
+     with_idempotency do
+       validate_media!
++      @formatted_metadata_options = { formatted_entities: HtmlAwareFormatter.entities(@text, @options[:content_type]) }.compact
+ 
+       if scheduled?
+         schedule_status!
+@@ -68,8 +70,11 @@ class PostStatusService < BaseService
+     end
+ 
+     unless scheduled?
+-      postprocess_status!
+-      bump_potential_friendship!
++      if @options[:postprocess_after_commit]
++        ActiveRecord.after_all_transactions_commit { finish_publication! }
++      else
++        finish_publication!
++      end
+     end
+ 
+     @status
+@@ -93,7 +98,7 @@ class PostStatusService < BaseService
+ 
+   def process_status!
+     @status = @account.statuses.new(status_attributes)
+-    process_mentions_service.call(@status)
++    process_mentions_service.call(@status, **@formatted_metadata_options)
+     safeguard_mentions!(@status)
+     safeguard_private_mention_quote!(@status)
+     attach_tagged_objects!(@status)
+@@ -169,8 +174,13 @@ class PostStatusService < BaseService
+     @status = @account.scheduled_statuses.new(scheduled_status_attributes).tap(&:delete)
+   end
+ 
++  def finish_publication!
++    postprocess_status!
++    bump_potential_friendship!
++  end
++
+   def postprocess_status!
+-    process_hashtags_service.call(@status)
++    process_hashtags_service.call(@status, **@formatted_metadata_options)
+     Trends.tags.register(@status)
+     LinkCrawlWorker.perform_async(@status.id)
+     DistributionWorker.perform_async(@status.id)
+@@ -273,6 +283,7 @@ class PostStatusService < BaseService
+       thread: @in_reply_to,
+       poll_attributes: poll_attributes,
+       sensitive: @sensitive,
++      content_type: @options[:content_type],
+       spoiler_text: @options[:spoiler_text] || '',
+       visibility: @visibility,
+       language: valid_locale_cascade(@options[:language], @account.user&.preferred_posting_language, I18n.default_locale),
+diff --git a/app/services/process_hashtags_service.rb b/app/services/process_hashtags_service.rb
+index 0baea01..5baaedf 100644
+--- a/app/services/process_hashtags_service.rb
++++ b/app/services/process_hashtags_service.rb
+@@ -1,10 +1,10 @@
+ # frozen_string_literal: true
+ 
+ class ProcessHashtagsService < BaseService
+-  def call(status, raw_tags = [])
++  def call(status, raw_tags = [], formatted_entities: nil)
+     @status        = status
+     @account       = status.account
+-    @raw_tags      = status.local? ? Extractor.extract_hashtags(status.text) : raw_tags
++    @raw_tags      = status.local? ? local_hashtags(status, formatted_entities) : raw_tags
+     @previous_tags = status.tags.to_a
+     @current_tags  = []
+ 
+@@ -14,6 +14,13 @@ class ProcessHashtagsService < BaseService
+ 
+   private
+ 
++  def local_hashtags(status, formatted_entities)
++    formatted_entities ||= HtmlAwareFormatter.entities(status.text, status.content_type)
++    return formatted_entities.fetch('hashtags') if formatted_entities
++
++    Extractor.extract_hashtags(status.text)
++  end
++
+   def assign_tags!
+     @status.tags = @current_tags = Tag.find_or_create_by_names(@raw_tags)
+   end
+diff --git a/app/services/process_mentions_service.rb b/app/services/process_mentions_service.rb
+index 5ea38b7..8c2c7ec 100644
+--- a/app/services/process_mentions_service.rb
++++ b/app/services/process_mentions_service.rb
+@@ -6,7 +6,7 @@ class ProcessMentionsService < BaseService
+   # Scan status for mentions and fetch remote mentioned users,
+   # and create local mention pointers
+   # @param [Status] status
+-  def call(status)
++  def call(status, formatted_entities: nil)
+     @status = status
+ 
+     return unless @status.local?
+@@ -15,54 +15,65 @@ class ProcessMentionsService < BaseService
+     @current_mentions  = []
+ 
+     Status.transaction do
+-      scan_text!
++      scan_text!(formatted_entities)
+       assign_mentions!
+     end
+   end
+ 
+   private
+ 
+-  def scan_text!
+-    @status.text = @status.text.gsub(Account::MENTION_RE) do |match|
+-      username, domain = Regexp.last_match(1).split('@')
+-
+-      domain = if TagManager.instance.local_domain?(domain)
+-                 nil
+-               else
+-                 TagManager.instance.normalize_domain(domain)
+-               end
+-
+-      mentioned_account = Account.find_remote(username, domain)
+-
+-      # Unapproved and unconfirmed accounts should not be mentionable
+-      next match if mentioned_account&.local? && !(mentioned_account.user_confirmed? && mentioned_account.user_approved?)
+-
+-      # If the account cannot be found or isn't the right protocol,
+-      # first try to resolve it
+-      if mention_undeliverable?(mentioned_account)
+-        begin
+-          mentioned_account = ResolveAccountService.new.call(Regexp.last_match(1))
+-        rescue Webfinger::Error, *Mastodon::HTTP_CONNECTION_ERRORS, Mastodon::UnexpectedResponseError
+-          mentioned_account = nil
+-        end
++  def scan_text!(formatted_entities)
++    formatted_entities ||= HtmlAwareFormatter.entities(@status.text, @status.content_type)
++
++    if formatted_entities
++      formatted_entities.fetch('mentions').each { |acct| resolve_mention(acct) }
++    else
++      @status.text = @status.text.gsub(Account::MENTION_RE) do |match|
++        resolved = resolve_mention(Regexp.last_match(1))
++        resolved ? "@#{resolved.acct}" : match
+       end
++    end
++
++    @status.save! if @status.persisted?
++  end
+ 
+-      # If after resolving it still isn't found or isn't the right
+-      # protocol, then give up
+-      next match if mention_undeliverable?(mentioned_account) || mentioned_account&.unavailable?
++  def resolve_mention(acct)
++    username, domain = acct.split('@')
+ 
+-      mention   = @previous_mentions.find { |x| x.account_id == mentioned_account.id }
+-      mention ||= @current_mentions.find  { |x| x.account_id == mentioned_account.id }
+-      mention ||= @status.mentions.new(account: mentioned_account)
++    domain = if TagManager.instance.local_domain?(domain)
++               nil
++             else
++               TagManager.instance.normalize_domain(domain)
++             end
+ 
+-      mention.silent = false
++    mentioned_account = Account.find_remote(username, domain)
+ 
+-      @current_mentions << mention
++    # Unapproved and unconfirmed accounts should not be mentionable
++    return if mentioned_account&.local? && !(mentioned_account.user_confirmed? && mentioned_account.user_approved?)
+ 
+-      "@#{mentioned_account.acct}"
++    # If the account cannot be found or isn't the right protocol,
++    # first try to resolve it
++    if mention_undeliverable?(mentioned_account)
++      begin
++        mentioned_account = ResolveAccountService.new.call(acct)
++      rescue Webfinger::Error, *Mastodon::HTTP_CONNECTION_ERRORS, Mastodon::UnexpectedResponseError
++        mentioned_account = nil
++      end
+     end
+ 
+-    @status.save! if @status.persisted?
++    # If after resolving it still isn't found or isn't the right
++    # protocol, then give up
++    return if mention_undeliverable?(mentioned_account) || mentioned_account&.unavailable?
++
++    mention   = @previous_mentions.find { |x| x.account_id == mentioned_account.id }
++    mention ||= @current_mentions.find  { |x| x.account_id == mentioned_account.id }
++    mention ||= @status.mentions.new(account: mentioned_account)
++
++    mention.silent = false
++
++    @current_mentions << mention
++
++    mentioned_account
+   end
+ 
+   def assign_mentions!
+diff --git a/app/services/update_status_service.rb b/app/services/update_status_service.rb
+index 10e14f8..63fef8e 100644
+--- a/app/services/update_status_service.rb
++++ b/app/services/update_status_service.rb
+@@ -13,6 +13,7 @@ class UpdateStatusService < BaseService
+   # @option options [Array<Hash>] :media_attributes
+   # @option options [Hash] :poll
+   # @option options [String] :text
++  # @option options [String] :content_type
+   # @option options [String] :spoiler_text
+   # @option options [Boolean] :sensitive
+   # @option options [String] :language
+@@ -115,6 +116,7 @@ class UpdateStatusService < BaseService
+       @status.text = @options[:text].presence || ''
+       @status.text = @options.delete(:spoiler_text) || '' if @status.text.blank? && @status.quote.blank?
+     end
++    update_content_type! if @options.key?(:content_type)
+     @status.spoiler_text = @options[:spoiler_text] || '' if @options.key?(:spoiler_text)
+     @status.sensitive    = @options[:sensitive] || @options[:spoiler_text].present? if @options.key?(:sensitive) || @options.key?(:spoiler_text)
+     @status.language     = valid_locale_cascade(@options[:language], @status.language, @status.account.user&.preferred_posting_language, I18n.default_locale)
+@@ -123,20 +125,27 @@ class UpdateStatusService < BaseService
+     # We raise here to rollback the entire transaction
+     raise NoChangesSubmittedError unless significant_changes?
+ 
++    @formatted_metadata_options = { formatted_entities: HtmlAwareFormatter.entities(@status.text, @status.content_type) }.compact
+     @status.edited_at = Time.now.utc
+     @status.save!
+   end
+ 
++  def update_content_type!
++    previous_content_type = @status.effective_content_type
++    @status.content_type = @options[:content_type]
++    @status.restore_content_type! if @status.effective_content_type == previous_content_type
++  end
++
+   def reset_preview_card!
+-    return unless @status.text_previously_changed?
++    return unless @status.text_previously_changed? || @status.content_type_previously_changed?
+ 
+     @status.reset_preview_card!
+     LinkCrawlWorker.perform_async(@status.id)
+   end
+ 
+   def update_metadata!
+-    ProcessHashtagsService.new.call(@status)
+-    ProcessMentionsService.new.call(@status)
++    ProcessHashtagsService.new.call(@status, **@formatted_metadata_options)
++    ProcessMentionsService.new.call(@status, **@formatted_metadata_options)
+     ProcessLinksService.new.call(@status)
+   end
+ 
+diff --git a/app/workers/publish_scheduled_status_worker.rb b/app/workers/publish_scheduled_status_worker.rb
+index 0e34aa7..3f43e7d 100644
+--- a/app/workers/publish_scheduled_status_worker.rb
++++ b/app/workers/publish_scheduled_status_worker.rb
+@@ -6,15 +6,25 @@ class PublishScheduledStatusWorker
+   sidekiq_options lock: :until_executed, lock_ttl: 1.hour.to_i
+ 
+   def perform(scheduled_status_id)
+-    scheduled_status = ScheduledStatus.find(scheduled_status_id)
+-    scheduled_status.destroy!
++    ScheduledStatus.transaction do
++      scheduled_status = ScheduledStatus.lock.find(scheduled_status_id)
++      scheduled_status.destroy!
+ 
+-    return true if scheduled_status.account.user_disabled?
++      next true if scheduled_status.account.user_disabled?
+ 
+-    PostStatusService.new.call(
+-      scheduled_status.account,
+-      options_with_objects(scheduled_status.params.with_indifferent_access)
+-    )
++      publish(scheduled_status)
++    end
++  rescue ActiveRecord::RecordNotFound
++    true
++  end
++
++  private
++
++  def publish(scheduled_status)
++    Status.transaction(requires_new: true) do
++      options = options_with_objects(scheduled_status.params.with_indifferent_access)
++      PostStatusService.new.call(scheduled_status.account, options.merge(postprocess_after_commit: true))
++    end
+   rescue ActiveRecord::RecordNotFound, ActiveRecord::RecordInvalid
+     true
+   end
+diff --git a/config/application.rb b/config/application.rb
+index f7d0ac5..7972aad 100644
+--- a/config/application.rb
++++ b/config/application.rb
+@@ -98,6 +98,7 @@ module Mastodon
+       require_relative '../lib/paperclip/vips_lazy_thumbnail'
+     end
+ 
++    config.x.status_formatters = {}
+     config.x.cache_buster = config_for(:cache_buster)
+     config.x.captcha = config_for(:captcha)
+     config.x.email = config_for(:email)
+diff --git a/spec/lib/html_aware_formatter_registered_format_spec.rb b/spec/lib/html_aware_formatter_registered_format_spec.rb
+new file mode 100644
+index 0000000..c2bdeea
+--- /dev/null
++++ b/spec/lib/html_aware_formatter_registered_format_spec.rb
+@@ -0,0 +1,56 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe HtmlAwareFormatter do
++  let(:content_type) { 'text/x-example' }
++  let(:formatter) do
++    Class.new(TextFormatter) do
++      def to_s
++        '<p>Use <code>&lt;section&gt;</code> here.</p><ul><li>First</li><li>Second</li></ul>' \
++          '<p><code>https://example.com/code</code> <a href="https://example.com/html">Article</a></p>'
++      end
++    end
++  end
++
++  before do
++    stub_const('RegisteredTestFormatter', formatter)
++    allow(Rails.configuration.x).to receive(:status_formatters).and_return({ content_type => formatter.name })
++  end
++
++  it 'keeps a blank formatted source when the HTML body has text', :aggregate_failures do
++    parser = ActivityPub::Parser::StatusParser.new({
++      'type' => 'Note', 'contentMap' => { 'en' => '<p>Visible body</p>' },
++      'source' => { 'mediaType' => content_type, 'content' => " \n" }
++    })
++
++    expect(parser.content_type).to eq content_type
++    expect(parser.processed_text).to eq " \n"
++  end
++
++  it 'keeps the registered format for an empty body with no alternative text', :aggregate_failures do
++    parser = ActivityPub::Parser::StatusParser.new({
++      'type' => 'Note', 'content' => '<p></p>',
++      'source' => { 'mediaType' => content_type, 'content' => '' }
++    })
++
++    expect(parser.content_type).to eq content_type
++    expect(parser.processed_text).to eq ''
++  end
++
++  it 'chooses the rendered link even when the local source has a code URL first' do
++    status = Fabricate(:status, content_type: content_type, text: 'https://example.com/code https://example.com/html')
++    card = Fabricate(:preview_card, url: 'https://example.com/html')
++    stub_request(:get, 'https://example.com/html').to_return(headers: { 'Content-Type' => 'text/html' }, body: '<title>Article</title>')
++
++    FetchLinkCardService.new.call(status)
++
++    expect(status.reload.preview_card).to eq card
++  end
++
++  it 'indexes the visible code and separates list items in a remote formatted status' do
++    status = Fabricate(:status, account: Fabricate(:account, domain: 'remote.example'), content_type: content_type, text: 'Use `<section>` here.')
++
++    expect(status.searchable_text).to include("Use <section> here.\nFirst\nSecond")
++  end
++end
+diff --git a/spec/requests/api/v1/statuses/sources_spec.rb b/spec/requests/api/v1/statuses/sources_spec.rb
+index 6b769f3..5ae2663 100644
+--- a/spec/requests/api/v1/statuses/sources_spec.rb
++++ b/spec/requests/api/v1/statuses/sources_spec.rb
+@@ -28,6 +28,7 @@ RSpec.describe 'Sources' do
+           id: status.id.to_s,
+           text: status.text,
+           spoiler_text: status.spoiler_text,
++          content_type: 'text/plain',
+         })
+       end
+     end
+@@ -61,6 +62,7 @@ RSpec.describe 'Sources' do
+           id: status.id.to_s,
+           text: status.text,
+           spoiler_text: status.spoiler_text,
++          content_type: 'text/plain',
+         })
+       end
+     end
+diff --git a/spec/requests/api/v1/statuses_spec.rb b/spec/requests/api/v1/statuses_spec.rb
+index e3bfe60..483d390 100644
+--- a/spec/requests/api/v1/statuses_spec.rb
++++ b/spec/requests/api/v1/statuses_spec.rb
+@@ -149,11 +149,24 @@ RSpec.describe '/api/v1/statuses' do
+           expect(response).to have_http_status(200)
+           expect(response.content_type)
+             .to start_with('application/json')
++          expect(response.parsed_body).to_not include(:content_type)
+           expect(response.headers['X-RateLimit-Limit']).to eq RateLimiter::FAMILIES[:statuses][:limit].to_s
+           expect(response.headers['X-RateLimit-Remaining']).to eq (RateLimiter::FAMILIES[:statuses][:limit] - 1).to_s
+         end
+       end
+ 
++      context 'with explicit plain text content type' do
++        let(:params) { { status: 'Hello world', content_type: 'text/plain' } }
++
++        it 'creates a plain text status without exposing content type in the response', :aggregate_failures do
++          subject
++
++          expect(response).to have_http_status(200)
++          expect(response.parsed_body).to_not include(:content_type)
++          expect(user.account.statuses.last.content_type).to eq 'text/plain'
++        end
++      end
++
+       context 'without a quote policy' do
+         let(:user) do
+           Fabricate(:user, settings: { default_quote_policy: 'followers' })
+@@ -476,7 +489,7 @@ RSpec.describe '/api/v1/statuses' do
+       end
+ 
+       let(:scopes) { 'write:statuses' }
+-      let(:status) { Fabricate(:status, account: user.account) }
++      let(:status) { Fabricate(:status, account: user.account, content_type: 'text/plain') }
+       let!(:media) { Fabricate(:media_attachment, status: status) }
+ 
+       it_behaves_like 'forbidden for wrong scope', 'read read:statuses'
+@@ -489,6 +502,7 @@ RSpec.describe '/api/v1/statuses' do
+           .to start_with('application/json')
+         expect(response.parsed_body).to include(
+           id: status.id.to_s,
++          content_type: 'text/plain',
+           media_attachments: contain_exactly(
+             a_hash_including(
+               id: media.id.to_s,
+@@ -537,6 +551,27 @@ RSpec.describe '/api/v1/statuses' do
+         expect(status.reload.text).to eq 'I am updated'
+       end
+ 
++      context 'with explicit plain text content type' do
++        let(:params) { { status: 'I am updated', content_type: 'text/plain' } }
++
++        it 'updates the text without changing its existing plain text format', :aggregate_failures do
++          subject
++
++          expect(response).to have_http_status(200)
++          expect(response.parsed_body).to_not include(:content_type)
++          expect(status.reload).to have_attributes(text: 'I am updated', content_type: nil)
++        end
++      end
++
++      context 'when content type param is omitted' do
++        let(:status) { Fabricate(:status, account: user.account, content_type: 'text/plain') }
++
++        it 'preserves the existing content type' do
++          expect { subject }
++            .to_not(change { status.reload.content_type })
++        end
++      end
++
+       context 'when updating only the quote policy' do
+         let(:params) { { status: status.text, quote_approval_policy: 'public' } }
+ 
+diff --git a/spec/serializers/rest/status_serializer_spec.rb b/spec/serializers/rest/status_serializer_spec.rb
+index 0ad4841..1485122 100644
+--- a/spec/serializers/rest/status_serializer_spec.rb
++++ b/spec/serializers/rest/status_serializer_spec.rb
+@@ -20,6 +20,28 @@ RSpec.describe REST::StatusSerializer do
+   let(:status) { Fabricate(:status, account: alice) }
+ 
+   context 'with a local status' do
++    context 'when source is requested' do
++      subject do
++        serialized_record_json(
++          status,
++          described_class,
++          options: {
++            scope: current_user,
++            scope_name: :current_user,
++            source_requested: true,
++          }
++        )
++      end
++
++      it 'includes the effective content type with source text' do
++        expect(subject)
++          .to include(
++            'text' => status.text,
++            'content_type' => 'text/plain'
++          )
++      end
++    end
++
+     context 'with a quote and a CW but no contents' do
+       let(:quoted_status) { Fabricate(:status, account: alice) }
+       let(:status) { Fabricate.build(:status, account: alice, text: '', spoiler_text: 'this is a CW') }
+diff --git a/spec/services/fetch_link_card_service_spec.rb b/spec/services/fetch_link_card_service_spec.rb
+index 9a3bf78..916e1d9 100644
+--- a/spec/services/fetch_link_card_service_spec.rb
++++ b/spec/services/fetch_link_card_service_spec.rb
+@@ -348,7 +348,7 @@ RSpec.describe FetchLinkCardService do
+           .map { |u| Addressable::URI.parse(u).normalize.to_s }
+ 
+         service = described_class.new
+-        service.instance_variable_set(:@status, instance_double(Status, local?: true, text: sample))
++        service.instance_variable_set(:@status, instance_double(Status, local?: true, content_type: nil, text: sample))
+         picked = service.send(:parse_urls)&.to_s
+ 
+         if picked
+diff --git a/spec/services/post_status_service_spec.rb b/spec/services/post_status_service_spec.rb
+index 052dc45..7c50b0b 100644
+--- a/spec/services/post_status_service_spec.rb
++++ b/spec/services/post_status_service_spec.rb
+@@ -15,6 +15,13 @@ RSpec.describe PostStatusService do
+     expect(status.text).to eq text
+   end
+ 
++  it 'creates a plain text status with an explicit content type' do
++    status = subject.call(Fabricate(:account), text: 'test status update', content_type: 'text/plain')
++
++    expect(status).to be_persisted
++    expect(status.content_type).to eq 'text/plain'
++  end
++
+   it 'creates a new response status' do
+     in_reply_to_status = Fabricate(:status)
+     account = Fabricate(:account)
+@@ -34,7 +41,7 @@ RSpec.describe PostStatusService do
+ 
+     it 'schedules a status for future creation and does not create one immediately' do
+       media = Fabricate(:media_attachment, account: account)
+-      status = subject.call(account, text: 'Hi future!', media_ids: [media.id.to_s], scheduled_at: future)
++      status = subject.call(account, text: 'Hi future!', content_type: 'text/plain', media_ids: [media.id.to_s], scheduled_at: future)
+ 
+       expect(status)
+         .to be_a(ScheduledStatus)
+@@ -42,6 +49,7 @@ RSpec.describe PostStatusService do
+           scheduled_at: eq(future),
+           params: include(
+             'text' => eq('Hi future!'),
++            'content_type' => eq('text/plain'),
+             'media_ids' => contain_exactly(media.id.to_s)
+           )
+         )
+diff --git a/spec/services/update_status_service_spec.rb b/spec/services/update_status_service_spec.rb
+index 7b5cf08..3cc84a5 100644
+--- a/spec/services/update_status_service_spec.rb
++++ b/spec/services/update_status_service_spec.rb
+@@ -73,6 +73,17 @@ RSpec.describe UpdateStatusService do
+     end
+   end
+ 
++  context 'when an explicit content type is supplied' do
++    let(:status) { Fabricate(:status, text: 'Foo', content_type: nil, language: 'en') }
++
++    it 'keeps the original value without recording an edit', :aggregate_failures do
++      subject.call(status, status.account_id, text: 'Foo', content_type: 'text/plain')
++
++      expect(status.reload).to have_attributes(content_type: nil, edited_at: nil)
++      expect(status.edits).to be_empty
++    end
++  end
++
+   context 'when content warning changes' do
+     let(:status) { Fabricate(:status, text: 'Foo', spoiler_text: '') }
+     let(:preview_card) { Fabricate(:preview_card) }
+@@ -222,4 +233,24 @@ RSpec.describe UpdateStatusService do
+     subject.call(status, status.account_id, text: 'Bar')
+     expect(ActivityPub::DistributionWorker).to have_received(:perform_async)
+   end
++
++  context 'when a stored content type is no longer supported' do
++    let(:status) { Fabricate(:status, text: 'Foo') }
++
++    before { status.update_column(:content_type, 'text/x-retired') }
++
++    it 'can switch to plain text while preserving the original format in history', :aggregate_failures do
++      subject.call(status, status.account_id, text: 'Bar', content_type: 'text/plain')
++
++      expect(status.reload).to have_attributes(text: 'Bar', content_type: 'text/plain')
++      expect(status.edits.ordered.pluck(:content_type)).to eq ['text/x-retired', 'text/plain']
++    end
++
++    it 'can update the text while leaving the existing type in place', :aggregate_failures do
++      subject.call(status, status.account_id, text: 'Bar')
++
++      expect(status.reload).to have_attributes(text: 'Bar', content_type: 'text/x-retired')
++      expect(status.edits.ordered.pluck(:content_type)).to eq ['text/x-retired', 'text/x-retired']
++    end
++  end
+ end
+diff --git a/spec/workers/publish_scheduled_status_worker_spec.rb b/spec/workers/publish_scheduled_status_worker_spec.rb
+index 81480f7..43eda08 100644
+--- a/spec/workers/publish_scheduled_status_worker_spec.rb
++++ b/spec/workers/publish_scheduled_status_worker_spec.rb
+@@ -7,6 +7,45 @@ RSpec.describe PublishScheduledStatusWorker do
+ 
+   let(:scheduled_status) { Fabricate(:scheduled_status, params: { text: 'Hello world, future!' }) }
+ 
++  context 'when a registered formatter fails during publication' do
++    let(:content_type) { 'text/x-example' }
++    let(:formatter) do
++      Class.new(TextFormatter) do
++        def self.entities(_text)
++          { 'mentions' => [], 'hashtags' => [] }
++        end
++      end
++    end
++    let(:scheduled_status) do
++      Fabricate(:scheduled_status, account: Fabricate(:user).account, params: { text: 'Example', content_type: content_type })
++    end
++
++    before do
++      stub_const('ScheduledTestFormatter', formatter)
++      allow(Rails.configuration.x).to receive(:status_formatters).and_return({ content_type => formatter.name })
++    end
++
++    it 'preserves the reservation and publishes once when retried', :aggregate_failures do
++      attachment = Fabricate(:media_attachment, account: scheduled_status.account, scheduled_status: scheduled_status)
++      scheduled_status.update!(params: scheduled_status.params.merge('media_ids' => [attachment.id]))
++      allow(formatter).to receive(:entities).and_raise(IOError)
++
++      expect { subject.perform(scheduled_status.id) }.to raise_error(IOError)
++      expect(ScheduledStatus.exists?(scheduled_status.id)).to be true
++      expect(attachment.reload.scheduled_status_id).to eq scheduled_status.id
++      expect(scheduled_status.account.statuses).to be_empty
++
++      allow(formatter).to receive(:entities).and_call_original
++      2.times { subject.perform(scheduled_status.id) }
++
++      published_status = scheduled_status.account.statuses.sole
++      expect(published_status.content_type).to eq content_type
++      expect(attachment.reload.status_id).to eq published_status.id
++      expect(ScheduledStatus.exists?(scheduled_status.id)).to be false
++      expect(DistributionWorker).to have_enqueued_sidekiq_job(published_status.id)
++    end
++  end
++
+   describe 'perform' do
+     before do
+       subject.perform(scheduled_status.id)

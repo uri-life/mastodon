@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Mon, 7 Dec 2026 10:20:00 +0900
+Subject: [PATCH] Show color previews for six-digit hex hashtags
+
+
+diff --git a/app/javascript/mastodon/components/status/handled_link.module.scss b/app/javascript/mastodon/components/status/handled_link.module.scss
+index 21a3ae2..4b8f299 100644
+--- a/app/javascript/mastodon/components/status/handled_link.module.scss
++++ b/app/javascript/mastodon/components/status/handled_link.module.scss
+@@ -10,3 +10,13 @@
+     text-decoration: underline;
+   }
+ }
++
++.colorPreview {
++  display: inline-block;
++  flex: none;
++  box-sizing: border-box;
++  width: 0.75em;
++  height: 0.75em;
++  border: 1px solid var(--color-text-secondary);
++  border-radius: 50%;
++}
+diff --git a/app/javascript/mastodon/components/status/handled_link.tsx b/app/javascript/mastodon/components/status/handled_link.tsx
+index bb5d5bd..1a97735 100644
+--- a/app/javascript/mastodon/components/status/handled_link.tsx
++++ b/app/javascript/mastodon/components/status/handled_link.tsx
+@@ -14,6 +14,7 @@ import { MenuTriggerText } from '../menu';
+ import { Tooltip } from '../tooltip';
+ 
+ import classes from './handled_link.module.scss';
++import { renderHashtagColorPreview } from './hashtag_color_preview';
+ 
+ export interface HandledLinkProps {
+   href: string;
+@@ -38,14 +39,12 @@ export const HandledLink: React.FC<
+   ...props
+ }) => {
+   // Handle hashtags
++  const hasPrefix = text.startsWith('#') || text.startsWith('＃');
+   if (
+-    (text.startsWith('#') ||
+-      prevText?.endsWith('#') ||
+-      text.startsWith('＃') ||
+-      prevText?.endsWith('＃')) &&
++    (hasPrefix || prevText?.endsWith('#') || prevText?.endsWith('＃')) &&
+     !text.includes('%')
+   ) {
+-    const hashtag = text.slice(1).trim();
++    const hashtag = (hasPrefix ? text.slice(1) : text).trim();
+ 
+     return (
+       <HashtagMenu tagId={hashtag} accountId={hashtagAccountId}>
+@@ -53,6 +52,7 @@ export const HandledLink: React.FC<
+           className={classes.hashtag}
+           href={`/tags/${encodeURIComponent(hashtag)}`}
+         >
++          {renderHashtagColorPreview(hashtag)}
+           {children}
+         </MenuTriggerText>
+       </HashtagMenu>
+diff --git a/app/javascript/mastodon/components/status/hashtag_bar.tsx b/app/javascript/mastodon/components/status/hashtag_bar.tsx
+index 55f8802..d3fef35 100644
+--- a/app/javascript/mastodon/components/status/hashtag_bar.tsx
++++ b/app/javascript/mastodon/components/status/hashtag_bar.tsx
+@@ -9,6 +9,7 @@ import { Button } from '../button';
+ import { HashtagMenu } from '../hashtag_menu';
+ import { MenuTrigger } from '../menu';
+ 
++import { renderHashtagColorPreview } from './hashtag_color_preview';
+ import classes from './styles.module.scss';
+ 
+ export const StatusHashtagBar: React.FC<{
+@@ -39,7 +40,7 @@ export const StatusHashtagBar: React.FC<{
+               size='xs'
+               inert={hiddenIndex > 0 && index >= hiddenIndex}
+             >
+-              #{hashtag}
++              {renderHashtagColorPreview(hashtag)}#{hashtag}
+             </MenuTrigger>
+           </HashtagMenu>
+         ))}
+diff --git a/app/javascript/mastodon/components/status/hashtag_color_preview.test.tsx b/app/javascript/mastodon/components/status/hashtag_color_preview.test.tsx
+new file mode 100644
+index 0000000..a6dc0ed
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/hashtag_color_preview.test.tsx
+@@ -0,0 +1,55 @@
++import { render, screen } from '@/testing/rendering';
++
++import { HandledLink } from './handled_link';
++import { StatusHashtagBar } from './hashtag_bar';
++
++describe('hashtag color previews', () => {
++  beforeAll(() => {
++    vi.stubGlobal('matchMedia', () => ({
++      matches: false,
++      addEventListener: vi.fn(),
++      removeEventListener: vi.fn(),
++    }));
++    vi.stubGlobal(
++      'ResizeObserver',
++      class {
++        observe = vi.fn();
++        disconnect = vi.fn();
++        unobserve = vi.fn();
++      },
++    );
++  });
++  afterAll(() => vi.unstubAllGlobals());
++
++  it.each([
++    ['#Ab12Cd', undefined, 'Ab12Cd'],
++    ['＃000000', undefined, '000000'],
++    ['123456', 'text #', '123456'],
++    ['FFFFFF', 'text ＃', 'FFFFFF'],
++  ] as const)('decorates the link for %s', (text, prevText, tag) => {
++    render(
++      <HandledLink href={`/tags/${tag}`} text={text} prevText={prevText}>
++        {text}
++      </HandledLink>,
++    );
++
++    const link = screen.getByRole('button', { name: text });
++    expect(link.getAttribute('href')).toBe(`/tags/${tag}`);
++    const preview = link.querySelector<HTMLElement>('[aria-hidden="true"]');
++    const color = document.createElement('span').style;
++    color.backgroundColor = `#${tag}`;
++    expect(preview?.style.backgroundColor).toBe(color.backgroundColor);
++  });
++
++  it('only decorates six-digit hex colors in the hashtag bar', () => {
++    const tags = ['123456', 'abc', 'AABBCCDD', 'food00'];
++    render(<StatusHashtagBar accountId='42' hashtags={tags} />);
++
++    for (const tag of tags) {
++      const button = screen.getByRole('button', { name: `#${tag}` });
++      expect(button.querySelector('[aria-hidden="true"]') !== null).toBe(
++        tag === '123456',
++      );
++    }
++  });
++});
+diff --git a/app/javascript/mastodon/components/status/hashtag_color_preview.tsx b/app/javascript/mastodon/components/status/hashtag_color_preview.tsx
+new file mode 100644
+index 0000000..ea4d444
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/hashtag_color_preview.tsx
+@@ -0,0 +1,13 @@
++import classes from './handled_link.module.scss';
++
++export function renderHashtagColorPreview(tag: string) {
++  if (!/^[0-9a-f]{6}$/i.test(tag)) return null;
++
++  return (
++    <span
++      aria-hidden='true'
++      className={classes.colorPreview}
++      style={{ backgroundColor: `#${tag}` }}
++    />
++  );
++}

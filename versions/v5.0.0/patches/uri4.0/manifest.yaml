@@ -1,0 +1,292 @@
+features:
+  about-page-layout:
+    name: About Page Layout
+    description: |
+      서버 소개에서 규칙을 먼저 펼쳐 보여 주고 관리자와 연락처를 하단에 배치합니다.
+    dependencies: []
+    dev-dependencies: []
+  activitypub-default-avatar:
+    name: ActivityPub Default Avatar
+    description: |
+      프로필 사진이 없는 계정의 ActivityPub 프로필에 서버 기본 아바타를 포함합니다.
+    dependencies: []
+    dev-dependencies: []
+  blurhash:
+    name: 6×6 BlurHash Previews
+    description: |
+      미디어 미리보기의 BlurHash를 가로·세로 각 6개 성분으로 생성합니다.
+    dependencies: []
+    dev-dependencies: []
+  branding-assets:
+    name: uri.life Branding Assets
+    description: |
+      프로필 사진이 없는 계정에 uri.life 기본 아바타를 표시하고 설정 화면에 uri.life 로고를 사용합니다.
+    dependencies: []
+    dev-dependencies: []
+  composer-mode:
+    name: Composer Mode
+    description: |
+      게시물 작성 모드를 선택하고 수정하거나 재작성할 때 기존 모드를 복원합니다.
+    dependencies:
+      - custom-locales
+      - status-content-type
+    dev-dependencies: []
+  composer-mode+locales:
+    name: Composer Mode Locales
+    description: |
+      웹 작성기의 입력 모드 변경 메뉴와 ‘평문’, ‘알 수 없음’ 항목에 한국어 번역을 추가합니다.
+    dependencies:
+      - composer-mode
+    dev-dependencies: []
+  composer-mode.markdown:
+    name: Markdown Posts
+    description: |
+      Markdown 게시물의 웹 작성, 저장, 표시 및 연합을 지원합니다.
+    dependencies:
+      - composer-mode
+    dev-dependencies: []
+  composer-mode.markdown.mfm:
+    name: Markdown-to-MFM Federation
+    description: |
+      로컬 Markdown 게시물의 ActivityPub Note에 Markdown 원문과 함께 목록 구조와 번호를 보존한 Misskey용 MFM 본문을 포함합니다.
+    dependencies:
+      - composer-mode.markdown
+      - mfm
+    dev-dependencies: []
+  composer-mode.mfm:
+    name: MFM Composer Mode
+    description: |
+      웹 작성기에서 MFM 형식을 선택하고 MFM 원문으로 게시물을 작성하거나 수정합니다.
+    dependencies:
+      - composer-mode
+      - mfm
+    dev-dependencies: []
+  composer-mode.mfm+locales:
+    name: Composer Mode MFM Locales
+    description: |
+      웹 작성기의 ‘MFM 문서 열기’ 링크에 한국어 번역을 추가합니다.
+    dependencies:
+      - composer-mode.mfm
+    dev-dependencies: []
+  custom-emoji-aspect-ratio:
+    name: Custom Emoji Aspect Ratio
+    description: |
+      커스텀 에모지를 화면별 표시 높이에 맞춰 원본 비율로 표시합니다.
+    dependencies: []
+    dev-dependencies: []
+  custom-locales:
+    name: Custom Locales
+    description: |
+      기능별 번역 파일을 Rails와 웹 클라이언트의 기본 번역에 병합해 문자열을 추가하거나 덮어쓸 수 있게 합니다.
+    dependencies: []
+    dev-dependencies: []
+  emoji-compatibility:
+    name: Extended Custom Emoji Support
+    description: |
+      로컬 커스텀 에모지 쇼트코드에 하이픈을 허용하고 길이를 1~256자로, 이미지 한도를 1 MiB로 늘립니다. 본문 인식 규칙과 영어 안내문도 갱신합니다.
+    dependencies:
+      - custom-locales
+    dev-dependencies: []
+  emoji-compatibility+locales:
+    name: Emoji Compatibility Locales
+    description: |
+      관리자 화면에서 허용하는 쇼트코드 문자를 한국어로 안내합니다.
+    dependencies:
+      - emoji-compatibility
+    dev-dependencies: []
+  emoji-shortcode-length:
+    name: Emoji Shortcode Character Counting
+    description: |
+      게시물 본문과 내용 경고, 프로필 표시 이름·자기소개·추가 필드에서 기본 에모지와 활성 로컬 커스텀 에모지의 쇼트코드를 한 글자로 계산합니다.
+    dependencies:
+      - status-length
+      - emoji-compatibility
+    dev-dependencies: []
+  fix-empty-profile-emoji-picker:
+    name: Fix Emoji Insertion in Empty Profile Fields
+    description: |
+      빈 프로필 입력란에서 선택한 첫 에모지를 삽입합니다.
+    dependencies: []
+    dev-dependencies: []
+  hashtag-color-preview:
+    name: Hashtag Color Preview
+    description: |
+      여섯 자리 16진수 해시태그 앞에 해당 색상의 원을 표시합니다.
+    dependencies:
+      - hashtag-numeric-only
+    dev-dependencies: []
+  hashtag-numeric-only:
+    name: Numeric-Only Hashtags
+    description: |
+      숫자만으로 이루어진 해시태그를 허용합니다.
+    dependencies: []
+    dev-dependencies: []
+  heif-avif-uploads:
+    name: HEIF and AVIF Image Uploads
+    description: |
+      HEIC·HEIF·AVIF 이미지의 업로드와 JPEG 변환을 활성화합니다.
+    dependencies:
+      - libheif
+    dev-dependencies: []
+  inline-emoji-input:
+    name: Inline Emoji Input
+    description: |
+      게시물 본문, 내용 경고와 프로필 입력란에서 인식한 쇼트코드를 에모지로 표시하고, 입력값에는 원래 쇼트코드를 보존합니다.
+    dependencies:
+      - emoji-compatibility
+    dev-dependencies: []
+  korean-localization:
+    name: Korean Localization
+    description: |
+      기본 한국어 로케일과 기본 정책 서식에 업스트림 재번역을 적용합니다.
+    dependencies: []
+    dev-dependencies: []
+  korean-localization+status-reactions.web+locales:
+    name: Korean Reaction Count Formatting
+    description: |
+      한국어 번역과 게시물 반응 번역을 함께 적용할 때 반응 수를 한국어 어순으로 표시합니다.
+    dependencies:
+      - korean-localization
+      - status-reactions.web+locales
+    dev-dependencies: []
+  libheif:
+    name: libheif
+    description: |
+      Docker에서 libheif 1.23.5를 코덱과 함께 빌드하고 libvips에 연결합니다.
+    dependencies: []
+    dev-dependencies: []
+  media-file-size:
+    name: Media Upload Size Limits
+    description: |
+      이미지 첨부 한도를 32 MiB, 동영상과 오디오 첨부 한도를 256 MiB로 늘립니다.
+    dependencies: []
+    dev-dependencies: []
+  media-transcoding-formats:
+    name: Media Transcoding Formats
+    description: |
+      동영상과 움직이는 GIF를 M4V로, 오디오를 AAC를 담은 M4A로 변환합니다.
+    dependencies: []
+    dev-dependencies: []
+  mfm:
+    name: MFM
+    description: |
+      MFM 원문을 저장하고 웹에서 표시하며 ActivityPub에서 원문과 HTML을 주고받습니다.
+    dependencies:
+      - status-content-type
+    dev-dependencies: []
+  ocr:
+    name: Korean and English OCR
+    description: |
+      대체 텍스트 작성기의 OCR에 한국어를 추가하고 영어 학습 데이터를 갱신합니다.
+    dependencies: []
+    dev-dependencies: []
+  profile-limits:
+    name: Profile Limits
+    description: |
+      표시 이름은 120자, 자기소개는 4,000자, 프로필 필드는 12개까지 허용하고 긴 필드 내용은 줄바꿈해 표시합니다.
+    dependencies: []
+    dev-dependencies: []
+  pull-mastodon-34818:
+    name: Pull mastodon/mastodon#34818
+    description: |
+      mastodon/mastodon#34818의 변경 사항을 적용합니다.
+    dependencies: []
+    dev-dependencies: []
+  rate-limits:
+    name: Rate Limits
+    description: |
+      API 요청 및 인증 시도에 적용하는 횟수와 시간 제한을 조정합니다.
+    dependencies: []
+    dev-dependencies: []
+  remove-get-app:
+    name: Remove App Download Links
+    description: |
+      서버 소개 페이지 하단과 탐색 사이드바에서 앱 다운로드 링크를 제거합니다.
+    dependencies: []
+    dev-dependencies: []
+  remove-server-hero-image:
+    name: Remove Server Hero Image
+    description: |
+      서버 배너, 서버 소개 페이지와 커스텀 홈페이지에서 서버 대표 이미지를 제거합니다.
+    dependencies: []
+    dev-dependencies: []
+  revert-mastodon-26396:
+    name: Revert mastodon/mastodon#26396
+    description: |
+      mastodon/mastodon#26396의 변경 사항을 되돌립니다.
+    dependencies: []
+    dev-dependencies: []
+  status-content-type:
+    name: Status Content Type
+    description: |
+      게시물과 수정 이력의 본문 형식을 검증·저장하고, REST API에서 게시물 작성·수정 시 형식을 지정하거나 원문 조회 시 확인할 수 있게 합니다.
+    dependencies:
+      - status-content-type.migrations
+    dev-dependencies: []
+  status-content-type.migrations:
+    name: Status Content Type Migrations
+    description: |
+      게시물과 수정 이력에 본문 형식을 저장할 열을 추가합니다.
+    dependencies: []
+    dev-dependencies: []
+  status-length:
+    name: Status Length
+    description: |
+      서버는 게시물을 최대 2,026자까지 허용합니다. 인스턴스 API는 현재 연도와 2,026 중 작은 값을 한도로 제공하고, 웹 작성기는 설정을 불러오기 전까지 한국 시간 기준 연도를 사용합니다.
+    dependencies: []
+    dev-dependencies: []
+  status-reactions.migrations:
+    name: Status Reactions Migrations
+    description: |
+      게시물 리액션 테이블과 집계 열을 추가하고 기존 리액션 수를 채웁니다. 일부 유니코드 에모지의 표기를 정규화하고, 그 결과 중복되는 리액션을 병합합니다.
+    dependencies: []
+    dev-dependencies: []
+  status-reactions.server:
+    name: Status Reactions Server
+    description: |
+      게시물 리액션의 등록과 취소, API, 연합 처리 및 알림을 지원하고 기본 영어 문자열을 제공합니다.
+    dependencies:
+      - custom-locales
+      - status-reactions.migrations
+    dev-dependencies: []
+  status-reactions.server+locales:
+    name: Status Reactions Server Locales
+    description: |
+      게시물 리액션의 알림 메일, 오류 메시지 등 서버 측 문구에 한국어 번역을 추가합니다.
+    dependencies:
+      - status-reactions.server
+    dev-dependencies: []
+  status-reactions.web:
+    name: Status Reactions Web
+    description: |
+      웹에서 게시물에 리액션을 추가·취소하고 반응한 계정 목록과 리액션 알림을 확인할 수 있게 하며, 기본 영어 문자열을 제공합니다.
+    dependencies:
+      - status-reactions.server
+    dev-dependencies: []
+  status-reactions.web+custom-emoji-aspect-ratio:
+    name: Status Reactions Web + Custom Emoji Aspect Ratio
+    description: |
+      게시물 리액션 버튼과 계정 목록 필터에서 커스텀 에모지를 원본 비율로 표시합니다.
+    dependencies:
+      - status-reactions.web
+      - custom-emoji-aspect-ratio
+    dev-dependencies: []
+  status-reactions.web+locales:
+    name: Status Reactions Web Locales
+    description: |
+      웹의 리액션 버튼, 반응한 계정 목록과 알림에 한국어 번역을 추가합니다.
+    dependencies:
+      - status-reactions.web
+    dev-dependencies: []
+  timezone:
+    name: Application Time Zone
+    description: |
+      DEFAULT_TIME_ZONE으로 Rails 애플리케이션의 시간대를 설정합니다.
+    dependencies: []
+    dev-dependencies: []
+  webm-mime-detection:
+    name: WebM MIME Type Detection
+    description: |
+      WebM 업로드의 MIME 유형이 모호하면 컨테이너와 트랙을 확인해 오디오와 동영상을 구분합니다.
+    dependencies: []
+    dev-dependencies: []

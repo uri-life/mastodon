@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sat, 5 Dec 2026 22:34:36 +0900
+Subject: [PATCH] Add Korean server translations for status reactions
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/config/locales/custom/status-reactions/ko.yml b/config/locales/custom/status-reactions/ko.yml
+new file mode 100644
+index 0000000..b618e10
+--- /dev/null
++++ b/config/locales/custom/status-reactions/ko.yml
+@@ -0,0 +1,16 @@
++ko:
++  unsubscriptions:
++    notification_emails:
++      reaction: 반응 알림 이메일
++  reactions:
++    errors:
++      remote_emoji_on_remote_status: 다른 서버의 게시물에는 다른 서버의 커스텀 에모지로 반응할 수 없습니다.
++  notification_mailer:
++    reaction:
++      body: '%{name} 님이 내 게시물에 반응했습니다:'
++      subject: "%{name} 님이 내 게시물에 반응했습니다"
++      title: 새 반응
++  simple_form:
++    labels:
++      notification_emails:
++        reaction: 누군가 내 게시물에 반응했을 때

@@ -1,0 +1,548 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 13 Aug 2026 04:14:20 +0900
+Subject: [PATCH] Select and restore composer modes when editing or redrafting
+ posts
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/actions/compose.js b/app/javascript/mastodon/actions/compose.js
+index da36978..07b483a 100644
+--- a/app/javascript/mastodon/actions/compose.js
++++ b/app/javascript/mastodon/actions/compose.js
+@@ -5,6 +5,7 @@ import { throttle } from 'lodash';
+ 
+ import api from '@/mastodon/api';
+ import { browserHistory } from '@/mastodon/components/router';
++import { DEFAULT_COMPOSE_CONTENT_TYPE } from '@/mastodon/features/compose/content_types';
+ import { countableText } from '@/mastodon/features/compose/util/counter';
+ import { tagHistory } from '@/mastodon/settings';
+ import { emojiMartSearch } from '@/mastodon/features/emoji/picker';
+@@ -94,7 +95,7 @@ const messages = defineMessages({
+   messageSaved: { id: 'compose.message.saved.body', defaultMessage: 'Message saved' },
+ });
+ 
+-export function setComposeToStatus(status, text, spoiler_text) {
++export function setComposeToStatus(status, text, spoiler_text, contentType) {
+   return (dispatch, getState) => {
+     const maxOptions = getState().server.server.item?.configuration.polls.max_options;
+ 
+@@ -103,6 +104,7 @@ export function setComposeToStatus(status, text, spoiler_text) {
+       status,
+       text,
+       spoiler_text,
++      contentType,
+       maxOptions,
+     });
+   }
+@@ -181,6 +183,8 @@ export function submitCompose(successCallback) {
+     const statusText   = getState().getIn(['compose', 'text'], '');
+     const media        = getState().getIn(['compose', 'media_attachments']);
+     const statusId     = getState().getIn(['compose', 'id'], null);
++    const contentType  = getState().getIn(['compose', 'content_type']);
++    const previousContentType = statusId === null ? DEFAULT_COMPOSE_CONTENT_TYPE : getState().getIn(['compose', 'initial_content_type']);
+     const hasQuote     = !!getState().getIn(['compose', 'quoted_status_id']);
+     const spoiler_text = getState().getIn(['compose', 'spoiler']) ? getState().getIn(['compose', 'spoiler_text'], '') : '';
+ 
+@@ -227,6 +231,7 @@ export function submitCompose(successCallback) {
+       method: statusId === null ? 'post' : 'put',
+       data: {
+         status: statusText,
++        content_type: contentType === previousContentType ? undefined : contentType,
+         spoiler_text,
+         in_reply_to_id: getState().getIn(['compose', 'in_reply_to'], null),
+         media_ids: media.map(item => item.get('id')),
+diff --git a/app/javascript/mastodon/actions/compose_typed.ts b/app/javascript/mastodon/actions/compose_typed.ts
+index 51a322b..afbdfd6 100644
+--- a/app/javascript/mastodon/actions/compose_typed.ts
++++ b/app/javascript/mastodon/actions/compose_typed.ts
+@@ -336,6 +336,10 @@ export const cancelPasteLinkCompose = createAction(
+ 
+ export const quoteComposeCancel = createAction('compose/quoteComposeCancel');
+ 
++export const changeComposeContentType = createAction<string>(
++  'compose/changeContentType',
++);
++
+ export const setComposeQuotePolicy = createAction<ApiQuotePolicy>(
+   'compose/setQuotePolicy',
+ );
+diff --git a/app/javascript/mastodon/actions/statuses.js b/app/javascript/mastodon/actions/statuses.js
+index ba606e5..81d3851 100644
+--- a/app/javascript/mastodon/actions/statuses.js
++++ b/app/javascript/mastodon/actions/statuses.js
+@@ -109,7 +109,7 @@ export function fetchStatusFail(id, error, skipLoading, parentQuotePostId) {
+   };
+ }
+ 
+-export function redraft(status, raw_text, quoted_status_id = null) {
++export function redraft(status, raw_text, quoted_status_id = null, contentType) {
+   return (dispatch, getState) => {
+     const maxOptions = getState().server.server.item?.configuration.polls.max_options;
+ 
+@@ -118,6 +118,7 @@ export function redraft(status, raw_text, quoted_status_id = null) {
+       status,
+       raw_text,
+       quoted_status_id,
++      contentType,
+       maxOptions,
+     });
+   };
+@@ -134,7 +135,7 @@ export const editStatus = (id) => (dispatch, getState) => {
+ 
+   api().get(`/api/v1/statuses/${id}/source`).then(response => {
+     dispatch(fetchStatusSourceSuccess());
+-    dispatch(setComposeToStatus(status, response.data.text, response.data.spoiler_text));
++    dispatch(setComposeToStatus(status, response.data.text, response.data.spoiler_text, response.data.content_type));
+   }).catch(error => {
+     dispatch(fetchStatusSourceFail(error));
+   });
+@@ -169,7 +170,7 @@ export function deleteStatus(id, withRedraft = false) {
+       dispatch(importFetchedAccount(response.data.account));
+ 
+       if (withRedraft) {
+-        dispatch(redraft(status, response.data.text, response.data.quote?.quoted_status?.id));
++        dispatch(redraft(status, response.data.text, response.data.quote?.quoted_status?.id, response.data.content_type));
+       } else {
+         dispatch(showAlert({ message: messages.deleteSuccess }));
+       }
+diff --git a/app/javascript/mastodon/features/compose/components/content_type.module.scss b/app/javascript/mastodon/features/compose/components/content_type.module.scss
+new file mode 100644
+index 0000000..d200c40
+--- /dev/null
++++ b/app/javascript/mastodon/features/compose/components/content_type.module.scss
+@@ -0,0 +1,28 @@
++.modeRow {
++  display: flex;
++  margin-bottom: var(--space-half);
++  border-radius: var(--radius-3);
++  transition: background-color 200ms;
++
++  &:hover,
++  &:has(> button[aria-checked='true']) {
++    background-color: var(--color-bg-highlight);
++  }
++
++  > :is(button, .documentationLink) {
++    margin-bottom: 0;
++  }
++
++  > button:hover:not(:active) {
++    background-color: transparent;
++  }
++
++  > a.documentationLink {
++    flex: none;
++
++    &:is(:hover, :active) {
++      color: var(--color-text-primary);
++      background-color: transparent;
++    }
++  }
++}
+diff --git a/app/javascript/mastodon/features/compose/components/content_type.tsx b/app/javascript/mastodon/features/compose/components/content_type.tsx
+new file mode 100644
+index 0000000..56770e3
+--- /dev/null
++++ b/app/javascript/mastodon/features/compose/components/content_type.tsx
+@@ -0,0 +1,117 @@
++import { useCallback } from 'react';
++
++import { defineMessage, FormattedMessage, useIntl } from 'react-intl';
++
++import { CodeIcon, InfoIcon } from '@phosphor-icons/react';
++
++import { changeComposeContentType } from '@/mastodon/actions/compose_typed';
++import { Button } from '@/mastodon/components/button';
++import {
++  Menu,
++  MenuItem,
++  MenuItemLink,
++  MenuList,
++  MenuTrigger,
++} from '@/mastodon/components/menu';
++import { useAppDispatch, useAppSelector } from '@/mastodon/store';
++
++import {
++  composeModes,
++  getComposeMode,
++  normalizeComposeContentType,
++} from '../content_types';
++
++import classes from './content_type.module.scss';
++
++const unknownFormat = defineMessage({
++  id: 'compose.input_mode.unknown',
++  defaultMessage: 'Unknown',
++});
++
++export const ComposeContentTypeButton: React.FC = () => {
++  const intl = useIntl();
++  const dispatch = useAppDispatch();
++  const selectedContentType = useAppSelector((state) =>
++    normalizeComposeContentType(state.compose.get('content_type')),
++  );
++  const initialContentType = useAppSelector((state) =>
++    normalizeComposeContentType(state.compose.get('initial_content_type')),
++  );
++  const selected = getComposeMode(selectedContentType);
++  const originalUnknownType = getComposeMode(initialContentType)
++    ? undefined
++    : initialContentType;
++  const modes = originalUnknownType
++    ? [
++        {
++          contentType: originalUnknownType,
++          label: unknownFormat,
++          documentation: undefined,
++        },
++        ...composeModes,
++      ]
++    : composeModes;
++  const isSubmitting = useAppSelector(
++    (state) => !!state.compose.get('is_submitting'),
++  );
++
++  const selectContentType = useCallback<
++    React.MouseEventHandler<HTMLButtonElement>
++  >(
++    ({ currentTarget }) => {
++      const value = currentTarget.value;
++      if (value === originalUnknownType || getComposeMode(value)) {
++        dispatch(changeComposeContentType(value));
++      }
++    },
++    [dispatch, originalUnknownType],
++  );
++
++  return (
++    <Menu>
++      <MenuTrigger
++        as={Button}
++        leadingIcon={CodeIcon}
++        size='sm'
++        disabled={isSubmitting}
++        tooltip={{
++          type: 'description',
++          text: (
++            <FormattedMessage
++              id='compose.input_mode.change'
++              defaultMessage='Change content type'
++            />
++          ),
++        }}
++      >
++        {intl.formatMessage(selected?.label ?? unknownFormat)}
++      </MenuTrigger>
++
++      <MenuList maxWidth={310} placement='bottom-end' strategy='fixed'>
++        {modes.map(({ contentType, label, documentation }) => (
++          <div key={contentType} className={classes.modeRow} role='presentation'>
++            <MenuItem
++              value={contentType}
++              role='menuitemradio'
++              aria-checked={contentType === selectedContentType}
++              disabled={isSubmitting}
++              onClick={selectContentType}
++            >
++              {intl.formatMessage(label)}
++            </MenuItem>
++            {documentation && (
++              <MenuItemLink
++                as='a'
++                href={documentation.href}
++                icon={InfoIcon}
++                className={classes.documentationLink}
++                aria-label={intl.formatMessage(documentation.label)}
++                title={intl.formatMessage(documentation.label)}
++              />
++            )}
++          </div>
++        ))}
++      </MenuList>
++    </Menu>
++  );
++};
+diff --git a/app/javascript/mastodon/features/compose/content_types.ts b/app/javascript/mastodon/features/compose/content_types.ts
+new file mode 100644
+index 0000000..689a01e
+--- /dev/null
++++ b/app/javascript/mastodon/features/compose/content_types.ts
+@@ -0,0 +1,39 @@
++import { defineMessage } from 'react-intl';
++import type { MessageDescriptor } from 'react-intl';
++
++export const DEFAULT_COMPOSE_CONTENT_TYPE = 'text/plain';
++type ComposeContentType = `text/${string}`;
++
++export interface ComposeMode {
++  contentType: ComposeContentType;
++  label: MessageDescriptor;
++  documentation?: {
++    href: string;
++    label: MessageDescriptor;
++  };
++}
++
++const plainText: ComposeMode = {
++  contentType: DEFAULT_COMPOSE_CONTENT_TYPE,
++  label: defineMessage({
++    id: 'compose.input_mode.plain',
++    defaultMessage: 'Plain text',
++  }),
++};
++
++const optionalModes = import.meta.glob<ComposeMode>('./content_types/*.ts', {
++  eager: true,
++  import: 'composeMode',
++});
++
++export const composeModes = [plainText, ...Object.values(optionalModes)];
++
++export function getComposeMode(value: string): ComposeMode | undefined {
++  return composeModes.find((mode) => mode.contentType === value);
++}
++
++export function normalizeComposeContentType(value: unknown): string {
++  return typeof value === 'string' && value !== ''
++    ? value
++    : DEFAULT_COMPOSE_CONTENT_TYPE;
++}
+diff --git a/app/javascript/mastodon/features/compose/form.tsx b/app/javascript/mastodon/features/compose/form.tsx
+index 1fc3caf..b3ddb5a 100644
+--- a/app/javascript/mastodon/features/compose/form.tsx
++++ b/app/javascript/mastodon/features/compose/form.tsx
+@@ -14,6 +14,7 @@ import {
+ import { useAppDispatch, useAppSelector } from '@/mastodon/store';
+ 
+ import { ComposeAttachments } from './components/attachments';
++import { ComposeContentTypeButton } from './components/content_type';
+ import { ComposeFooter } from './components/footer';
+ import { ComposeFormHeader } from './components/header';
+ import { ComposeHints } from './components/hints';
+@@ -71,9 +72,11 @@ export const ComposeForm: React.FC<
+       <div className={classes.toolbar}>
+         <ComposeVisibility className={classes.flexGrowWrap} />
+ 
+-        <LanguageButton />
+-
+-        <ComposeSettingsMenu />
++        <div className={classes.toolbarActions}>
++          <ComposeContentTypeButton />
++          <LanguageButton />
++          <ComposeSettingsMenu />
++        </div>
+       </div>
+ 
+       <ComposeTextarea
+diff --git a/app/javascript/mastodon/features/compose/styles.module.scss b/app/javascript/mastodon/features/compose/styles.module.scss
+index 3c4dd78..aae9bd9 100644
+--- a/app/javascript/mastodon/features/compose/styles.module.scss
++++ b/app/javascript/mastodon/features/compose/styles.module.scss
+@@ -68,6 +68,20 @@
+   }
+ }
+ 
++.toolbarActions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: flex-end;
++  gap: var(--space-2);
++  margin-inline-start: auto;
++
++  @media (width < #{variables.$mobile-menu-breakpoint}) {
++    flex-basis: 100%;
++    justify-content: flex-start;
++  }
++}
++
+ .flexGrowWrap {
+   display: flex;
+   align-items: center;
+diff --git a/app/javascript/mastodon/locales/custom/composer-mode/en.json b/app/javascript/mastodon/locales/custom/composer-mode/en.json
+new file mode 100644
+index 0000000..011f9ad
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/composer-mode/en.json
+@@ -0,0 +1,5 @@
++{
++  "compose.input_mode.change": "Change content type",
++  "compose.input_mode.plain": "Plain text",
++  "compose.input_mode.unknown": "Unknown"
++}
+diff --git a/app/javascript/mastodon/reducers/__tests__/compose_content_type-test.js b/app/javascript/mastodon/reducers/__tests__/compose_content_type-test.js
+new file mode 100644
+index 0000000..6029942
+--- /dev/null
++++ b/app/javascript/mastodon/reducers/__tests__/compose_content_type-test.js
+@@ -0,0 +1,71 @@
++import { fromJS } from 'immutable';
++
++import {
++  COMPOSE_SET_STATUS,
++  COMPOSE_SUBMIT_REQUEST,
++} from '@/mastodon/actions/compose';
++import { changeComposeContentType } from '@/mastodon/actions/compose_typed';
++import { REDRAFT } from '@/mastodon/actions/statuses';
++
++import { composeReducer } from '../compose';
++
++const unregisteredType = 'text/x.example';
++const status = fromJS({
++  id: '1',
++  media_attachments: [],
++  spoiler_text: '',
++  visibility: 'public',
++});
++
++describe('composer content type', () => {
++  it('restores the original format after temporarily choosing another format', () => {
++    const editing = composeReducer(undefined, {
++      type: COMPOSE_SET_STATUS,
++      status,
++      text: 'Example',
++      spoiler_text: '',
++      contentType: unregisteredType,
++    });
++
++    expect(editing.get('content_type')).toBe(unregisteredType);
++    expect(editing.get('initial_content_type')).toBe(unregisteredType);
++
++    const converted = composeReducer(
++      editing,
++      changeComposeContentType('text/plain'),
++    );
++    expect(converted.get('content_type')).toBe('text/plain');
++    expect(converted.get('initial_content_type')).toBe(unregisteredType);
++
++    const restored = composeReducer(
++      converted,
++      changeComposeContentType(unregisteredType),
++    );
++    expect(restored.get('content_type')).toBe(unregisteredType);
++  });
++
++  it('retains an unregistered format when redrafting', () => {
++    const redrafted = composeReducer(undefined, {
++      type: REDRAFT,
++      status,
++      raw_text: 'Example',
++      contentType: unregisteredType,
++    });
++
++    expect(redrafted.get('content_type')).toBe(unregisteredType);
++    expect(redrafted.get('initial_content_type')).toBe(unregisteredType);
++    expect(redrafted.get('id')).toBeNull();
++  });
++
++  it('does not change the format or idempotency key during submission', () => {
++    const draft = composeReducer(
++      undefined,
++      changeComposeContentType('text/markdown'),
++    );
++    const submitting = composeReducer(draft, { type: COMPOSE_SUBMIT_REQUEST });
++
++    expect(
++      composeReducer(submitting, changeComposeContentType('text/plain')),
++    ).toBe(submitting);
++  });
++});
+diff --git a/app/javascript/mastodon/reducers/compose.js b/app/javascript/mastodon/reducers/compose.js
+index fecfa22..6e4bd67 100644
+--- a/app/javascript/mastodon/reducers/compose.js
++++ b/app/javascript/mastodon/reducers/compose.js
+@@ -1,6 +1,7 @@
+ import { Map as ImmutableMap, List as ImmutableList, OrderedSet as ImmutableOrderedSet, fromJS, isList } from 'immutable';
+ 
+ import {
++  changeComposeContentType,
+   changeComposeVisibility,
+   changeUploadCompose,
+   rearrangeComposeAttachments,
+@@ -16,6 +17,8 @@ import {
+ } from '@/mastodon/actions/compose_typed';
+ import { timelineDelete } from 'mastodon/actions/timelines_typed';
+ 
++import { DEFAULT_COMPOSE_CONTENT_TYPE, normalizeComposeContentType } from '@/mastodon/features/compose/content_types';
++
+ import {
+   COMPOSE_MOUNT,
+   COMPOSE_UNMOUNT,
+@@ -93,6 +96,8 @@ const initialState = ImmutableMap({
+   default_privacy: 'public',
+   default_sensitive: false,
+   default_language: 'en',
++  content_type: DEFAULT_COMPOSE_CONTENT_TYPE,
++  initial_content_type: DEFAULT_COMPOSE_CONTENT_TYPE,
+   resetFileKey: Math.floor((Math.random() * 0x10000)),
+   idempotencyKey: null,
+   tagHistory: ImmutableList(),
+@@ -136,6 +141,8 @@ function clearAll(state) {
+     map.set('privacy', state.get('default_privacy'));
+     map.set('sensitive', state.get('default_sensitive'));
+     map.set('language', state.get('default_language'));
++    map.set('content_type', DEFAULT_COMPOSE_CONTENT_TYPE);
++    map.set('initial_content_type', DEFAULT_COMPOSE_CONTENT_TYPE);
+     map.update('media_attachments', list => list.clear());
+     map.set('progress', 0);
+     map.set('poll', null);
+@@ -379,6 +386,12 @@ export const composeReducer = (state = initialState, action) => {
+       });
+   } else if (quoteComposeCancel.match(action)) {
+     return state.set('quoted_status_id', null);
++  } else if (changeComposeContentType.match(action)) {
++    if (state.get('is_submitting') || action.payload === state.get('content_type')) {
++      return state;
++    }
++
++    return state.set('content_type', action.payload).set('idempotencyKey', uuid());
+   } else if (setComposeQuotePolicy.match(action)) {
+     return state.set('quote_policy', action.payload);
+   } else if (pasteLinkCompose.pending.match(action)) {
+@@ -590,6 +603,9 @@ export const composeReducer = (state = initialState, action) => {
+       map.set('idempotencyKey', uuid());
+       map.set('sensitive', action.status.get('sensitive'));
+       map.set('language', action.status.get('language'));
++      const contentType = normalizeComposeContentType(action.contentType);
++      map.set('content_type', contentType);
++      map.set('initial_content_type', contentType);
+       map.set('id', null);
+       map.set('quoted_status_id', action.quoted_status_id);
+       // Mastodon-authored posts can be expected to have at most one automatic approval policy
+@@ -624,7 +640,10 @@ export const composeReducer = (state = initialState, action) => {
+       map.set('caretPosition', null);
+       map.set('idempotencyKey', uuid());
+       map.set('sensitive', action.status.get('sensitive'));
++      const contentType = normalizeComposeContentType(action.contentType);
+       map.set('language', action.status.get('language'));
++      map.set('content_type', contentType);
++      map.set('initial_content_type', contentType);
+       map.set('quoted_status_id', action.status.getIn(['quote', 'quoted_status'], null));
+       // Mastodon-authored posts can be expected to have at most one automatic approval policy
+       map.set('quote_policy', action.status.getIn(['quote_approval', 'automatic', 0]) || 'nobody');
+diff --git a/app/javascript/mastodon/reducers/slices/composer.ts b/app/javascript/mastodon/reducers/slices/composer.ts
+index be1660b..bb124ad 100644
+--- a/app/javascript/mastodon/reducers/slices/composer.ts
++++ b/app/javascript/mastodon/reducers/slices/composer.ts
+@@ -207,6 +207,9 @@ export const selectComposerIsChanged = createAppSelector(
+       ) as unknown as Immutable.List<unknown>,
+     (state) => Number(state.compose.get('pending_media_attachments')),
+     (state) => state.composer.initialText,
++    (state) =>
++      state.compose.get('content_type') !==
++      state.compose.get('initial_content_type'),
+   ],
+   (
+     text,
+@@ -216,8 +219,10 @@ export const selectComposerIsChanged = createAppSelector(
+     attachments,
+     pendingAttachmentsNum,
+     initialText,
++    hasChangedContentType,
+   ) =>
+     text !== initialText ||
++    hasChangedContentType ||
+     spoilerText.trim().length > 0 ||
+     hasPoll ||
+     hasQuote ||
