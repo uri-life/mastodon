@@ -1,0 +1,729 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Fri, 11 Dec 2026 02:32:41 +0900
+Subject: [PATCH] Count recognized emoji shortcodes as one character in posts
+ and profiles
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/components/character_counter/index.tsx b/app/javascript/mastodon/components/character_counter/index.tsx
+index 6bc88c23ac..4f1effbb1c 100644
+--- a/app/javascript/mastodon/components/character_counter/index.tsx
++++ b/app/javascript/mastodon/components/character_counter/index.tsx
+@@ -10,6 +10,7 @@ import classes from './styles.module.scss';
+ 
+ interface CharacterCounterProps {
+   currentString: string;
++  countCharacters?: (text: string) => number;
+   maxLength: number;
+   recommended?: boolean;
+ }
+@@ -21,6 +22,7 @@ export const CharacterCounter = polymorphicForwardRef<
+   (
+     {
+       currentString,
++      countCharacters = length,
+       maxLength,
+       as: Component = 'span',
+       recommended = false,
+@@ -29,7 +31,7 @@ export const CharacterCounter = polymorphicForwardRef<
+     },
+     ref,
+   ) => {
+-    const currentLength = length(currentString);
++    const currentLength = countCharacters(currentString);
+     return (
+       <Component
+         {...props}
+diff --git a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+index 61ac897a30..d9a4a8f853 100644
+--- a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
++++ b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+@@ -27,6 +27,7 @@ export type EmojiInputProps = {
+   value?: string;
+   onChange?: (newValue: string) => void;
+   counterMax?: number;
++  countCharacters?: (text: string) => number;
+   recommended?: boolean;
+ } & Omit<CommonFieldWrapperProps, 'wrapperClassName'>;
+ 
+@@ -40,6 +41,7 @@ export const EmojiTextInputField: FC<
+   status,
+   maxLength,
+   counterMax = maxLength,
++  countCharacters,
+   recommended,
+   disabled,
+   ...otherProps
+@@ -51,6 +53,7 @@ export const EmojiTextInputField: FC<
+     hint,
+     status,
+     counterMax,
++    countCharacters,
+     recommended,
+     disabled,
+     inputRef,
+@@ -81,6 +84,7 @@ export const EmojiTextAreaField: FC<
+   label,
+   maxLength,
+   counterMax = maxLength,
++  countCharacters,
+   recommended,
+   disabled,
+   hint,
+@@ -94,6 +98,7 @@ export const EmojiTextAreaField: FC<
+     hint,
+     status,
+     counterMax,
++    countCharacters,
+     recommended,
+     disabled,
+     inputRef: textareaRef,
+@@ -131,6 +136,7 @@ const EmojiFieldWrapper: FC<
+   disabled,
+   inputRef,
+   counterMax,
++  countCharacters,
+   recommended = false,
+   ...otherProps
+ }) => {
+@@ -173,6 +179,7 @@ const EmojiFieldWrapper: FC<
+           />
+           {counterMax && (
+             <CharacterCounter
++              countCharacters={countCharacters}
+               currentString={value}
+               maxLength={counterMax}
+               recommended={recommended}
+diff --git a/app/javascript/mastodon/features/account_edit/modals/bio_modal.tsx b/app/javascript/mastodon/features/account_edit/modals/bio_modal.tsx
+index c18fa576d6..330bc194e6 100644
+--- a/app/javascript/mastodon/features/account_edit/modals/bio_modal.tsx
++++ b/app/javascript/mastodon/features/account_edit/modals/bio_modal.tsx
+@@ -5,6 +5,7 @@ import { defineMessages, useIntl } from 'react-intl';
+ 
+ import { EmojiTextAreaField } from '@/mastodon/components/form_fields';
+ import type { TextAreaProps } from '@/mastodon/components/form_fields/text_area_field';
++import { profileNoteLength } from '@/mastodon/features/account_edit/note_length';
+ import type { BaseConfirmationModalProps } from '@/mastodon/features/ui/components/confirmation_modals';
+ import { ConfirmationModal } from '@/mastodon/features/ui/components/confirmation_modals';
+ import { patchProfile } from '@/mastodon/reducers/slices/profile_edit';
+@@ -60,7 +61,7 @@ export const BioModal: FC<BaseConfirmationModalProps> = ({ onClose }) => {
+       onConfirm={handleSave}
+       onClose={onClose}
+       updating={isPending}
+-      disabled={!!maxLength && newBio.length > maxLength}
++      disabled={!!maxLength && profileNoteLength(newBio) > maxLength}
+       noFocusButton
+     >
+       <EmojiTextAreaField
+@@ -68,7 +69,8 @@ export const BioModal: FC<BaseConfirmationModalProps> = ({ onClose }) => {
+         value={newBio}
+         onChange={setNewBio}
+         aria-labelledby={titleId}
+-        maxLength={maxLength}
++        countCharacters={profileNoteLength}
++        counterMax={maxLength}
+         className={classes.bioField}
+         {...textAreaProps}
+         autoFocus
+diff --git a/app/javascript/mastodon/features/account_edit/modals/fields_modals.tsx b/app/javascript/mastodon/features/account_edit/modals/fields_modals.tsx
+index b2320bf129..9acdb53b95 100644
+--- a/app/javascript/mastodon/features/account_edit/modals/fields_modals.tsx
++++ b/app/javascript/mastodon/features/account_edit/modals/fields_modals.tsx
+@@ -13,6 +13,7 @@ import { closeModal } from '@/mastodon/actions/modal';
+ import { Button } from '@/mastodon/components/button';
+ import type { FieldStatus } from '@/mastodon/components/form_fields';
+ import { EmojiTextInputField } from '@/mastodon/components/form_fields';
++import { countEmojiText } from '@/mastodon/features/emoji/text_length';
+ import { useCustomEmojis } from '@/mastodon/hooks/useCustomEmojis';
+ import {
+   removeField,
+@@ -152,7 +153,7 @@ export const EditFieldModal = forwardRef<
+         };
+       }
+ 
+-      if (value.length > RECOMMENDED_LIMIT) {
++      if (countEmojiText(value) > RECOMMENDED_LIMIT) {
+         return {
+           variant: 'info',
+           message: intl.formatMessage(messages.warningLength),
+@@ -261,6 +262,10 @@ export const EditFieldModal = forwardRef<
+       confirm={intl.formatMessage(messages.save)}
+       onConfirm={handleSave}
+       updating={isPending}
++      disabled={
++        (nameLimit !== undefined && countEmojiText(newLabel) > nameLimit) ||
++        (valueLimit !== undefined && countEmojiText(newValue) > valueLimit)
++      }
+       className={classes.wrapper}
+     >
+       <EmojiTextInputField
+@@ -271,7 +276,7 @@ export const EditFieldModal = forwardRef<
+         label={intl.formatMessage(messages.editLabelField)}
+         hint={intl.formatMessage(messages.editLabelHint)}
+         status={fieldStatuses.label}
+-        maxLength={nameLimit}
++        countCharacters={countEmojiText}
+         counterMax={RECOMMENDED_LIMIT}
+         recommended
+       />
+@@ -284,7 +289,7 @@ export const EditFieldModal = forwardRef<
+         label={intl.formatMessage(messages.editValueField)}
+         hint={intl.formatMessage(messages.editValueHint)}
+         status={fieldStatuses.value}
+-        maxLength={valueLimit}
++        countCharacters={countEmojiText}
+         counterMax={RECOMMENDED_LIMIT}
+         recommended
+       />
+diff --git a/app/javascript/mastodon/features/account_edit/modals/name_modal.tsx b/app/javascript/mastodon/features/account_edit/modals/name_modal.tsx
+index edb17d75de..3bdda815b2 100644
+--- a/app/javascript/mastodon/features/account_edit/modals/name_modal.tsx
++++ b/app/javascript/mastodon/features/account_edit/modals/name_modal.tsx
+@@ -4,6 +4,7 @@ import type { FC } from 'react';
+ import { defineMessages, useIntl } from 'react-intl';
+ 
+ import { EmojiTextInputField } from '@/mastodon/components/form_fields';
++import { countEmojiText } from '@/mastodon/features/emoji/text_length';
+ import type { BaseConfirmationModalProps } from '@/mastodon/features/ui/components/confirmation_modals';
+ import { ConfirmationModal } from '@/mastodon/features/ui/components/confirmation_modals';
+ import { patchProfile } from '@/mastodon/reducers/slices/profile_edit';
+@@ -53,7 +54,7 @@ export const NameModal: FC<BaseConfirmationModalProps> = ({ onClose }) => {
+       onConfirm={handleSave}
+       onClose={onClose}
+       updating={isPending}
+-      disabled={!!maxLength && newName.length > maxLength}
++      disabled={!!maxLength && countEmojiText(newName) > maxLength}
+       noCloseOnConfirm
+       noFocusButton
+     >
+@@ -61,6 +62,7 @@ export const NameModal: FC<BaseConfirmationModalProps> = ({ onClose }) => {
+         value={newName}
+         onChange={setNewName}
+         aria-labelledby={titleId}
++        countCharacters={countEmojiText}
+         counterMax={maxLength}
+         label=''
+         autoFocus
+diff --git a/app/javascript/mastodon/features/account_edit/note_length.test.ts b/app/javascript/mastodon/features/account_edit/note_length.test.ts
+new file mode 100644
+index 0000000000..5ab0b18c4c
+--- /dev/null
++++ b/app/javascript/mastodon/features/account_edit/note_length.test.ts
+@@ -0,0 +1,13 @@
++import { profileNoteLength } from './note_length';
++
++describe('profileNoteLength', () => {
++  test.each([
++    [':wave::+1:', 2],
++    [':unknown_code:', 14],
++    ['한:wave:👩‍💻', 3],
++    ['https://example.org/path/:wave:/end :wave:', 25],
++    ['@alice@localhost :wave:', 8],
++  ] as const)('counts %s as %i', (text, expected) => {
++    expect(profileNoteLength(text)).toBe(expected);
++  });
++});
+diff --git a/app/javascript/mastodon/features/account_edit/note_length.ts b/app/javascript/mastodon/features/account_edit/note_length.ts
+new file mode 100644
+index 0000000000..b349c0b56e
+--- /dev/null
++++ b/app/javascript/mastodon/features/account_edit/note_length.ts
+@@ -0,0 +1,12 @@
++import { replaceUrls } from '@/mastodon/features/compose/util/url_regex';
++import { countEmojiText } from '@/mastodon/features/emoji/text_length';
++
++// Mirror NoteLengthValidator: replace URLs before reducing remote mentions.
++export function profileNoteLength(text: string) {
++  const withoutUrls = replaceUrls(text, 'x'.repeat(23));
++  const withoutDomains = withoutUrls.replace(
++    /(^|[^=/\p{L}\p{M}\p{N}\p{Pc}])@([a-z0-9_]+(?:[.-]+[a-z0-9_]+)*)@[\p{L}\p{M}\p{N}\p{Pc}\u06FD\u06FE\u0F0B\u3007]+(?:[.-]+[\p{L}\p{M}\p{N}\p{Pc}\u06FD\u06FE\u0F0B\u3007]+)*/giu,
++    '$1@$2',
++  );
++  return countEmojiText(withoutDomains);
++}
+diff --git a/app/javascript/mastodon/features/compose/components/selectors.ts b/app/javascript/mastodon/features/compose/components/selectors.ts
+index baa1b5eeaa..b654fc530a 100644
+--- a/app/javascript/mastodon/features/compose/components/selectors.ts
++++ b/app/javascript/mastodon/features/compose/components/selectors.ts
+@@ -1,5 +1,3 @@
+-import { length } from 'stringz';
+-
+ import type { ApiMediaAttachmentJSON } from '@/mastodon/api_types/media_attachments';
+ import type { ApiQuotePolicy } from '@/mastodon/api_types/quotes';
+ import { immutableListToSuggestions } from '@/mastodon/components/autosuggest/utils';
+@@ -8,7 +6,7 @@ import type { ComposeType } from '@/mastodon/reducers/slices/composer';
+ import { createAppSelector } from '@/mastodon/store';
+ import { DAY, MINUTE } from '@/mastodon/utils/time';
+ 
+-import { countableText, statusCharacterLimit } from '../util/counter';
++import { statusCharacterLimit, statusTextLength } from '../util/counter';
+ 
+ export const selectComposePrivacy = createAppSelector(
+   [
+@@ -64,12 +62,10 @@ export const selectComposeCharsCount = createAppSelector(
+         : '',
+   ],
+   (maxChars, text, spoilerText) => {
+-    const allText = countableText(text) + spoilerText;
+     return {
+       text,
+-      allText,
+       max: statusCharacterLimit(maxChars),
+-      current: length(allText),
++      current: statusTextLength(text, spoilerText),
+     };
+   },
+ );
+diff --git a/app/javascript/mastodon/features/compose/util/counter.test.ts b/app/javascript/mastodon/features/compose/util/counter.test.ts
+index 8f9d4fbb07..ae2047376e 100644
+--- a/app/javascript/mastodon/features/compose/util/counter.test.ts
++++ b/app/javascript/mastodon/features/compose/util/counter.test.ts
+@@ -1,4 +1,4 @@
+-import { countableText } from './counter';
++import { countableText, statusTextLength } from './counter';
+ import { extractMentionsWithIndices } from './url_regex';
+ 
+ const URL_PLACEHOLDER = 'xxxxxxxxxxxxxxxxxxxxxxx'; // 23 chars
+@@ -196,3 +196,19 @@ describe('extractMentionsWithIndices', () => {
+     ]);
+   });
+ });
++
++describe('statusTextLength', () => {
++  const local = new Set(['blob-cat', 'Case']);
++
++  test.each([
++    [':wave::+1:', ':blob-cat:', 3],
++    ['한:wave:글', ':Case:', 4],
++    [':not_here:', ':case:', 16],
++    ['a:wave:', ':wave:b', 14],
++    [':wa', 've:', 6],
++    ['https://example.com/:wave:/path', 'https://example.com', 42],
++    ['👩‍💻', ':wave:', 2],
++  ] as const)('counts %s and %s as %i', (body, warning, expected) => {
++    expect(statusTextLength(body, warning, local)).toBe(expected);
++  });
++});
+diff --git a/app/javascript/mastodon/features/compose/util/counter.ts b/app/javascript/mastodon/features/compose/util/counter.ts
+index 68beec4e77..b133392e17 100644
+--- a/app/javascript/mastodon/features/compose/util/counter.ts
++++ b/app/javascript/mastodon/features/compose/util/counter.ts
+@@ -1,5 +1,18 @@
++import { countEmojiText } from '@/mastodon/features/emoji/text_length';
++
+ import { replaceMentions, replaceUrls } from './url_regex';
+ 
++export function statusTextLength(
++  body: string,
++  warning: string,
++  customShortcodes?: ReadonlySet<string>,
++) {
++  return (
++    countEmojiText(countableText(body), customShortcodes) +
++    countEmojiText(warning, customShortcodes)
++  );
++}
++
+ // Mentions first, URLs second. uts58 will pull a partial URL out of
+ // some IDN hosts when the leading '@' tells it the start isn't a URL;
+ // matching mentions first means the legitimate '@user@host' span gets
+@@ -14,6 +27,7 @@ export function countableText(inputText: string) {
+ export function statusCharacterLimit(configuredLimit?: number) {
+   // Before the instance configuration loads, use the current year in Korea.
+   return (
+-    configuredLimit ?? new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCFullYear()
++    configuredLimit ??
++    new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCFullYear()
+   );
+ }
+diff --git a/app/javascript/mastodon/features/emoji/text_length.ts b/app/javascript/mastodon/features/emoji/text_length.ts
+new file mode 100644
+index 0000000000..f6aa450546
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/text_length.ts
+@@ -0,0 +1,26 @@
++import { length } from 'stringz';
++
++import emojiData from '@/mastodon/features/emoji/emoji_data.json';
++import { initialState } from '@/mastodon/initial_state';
++
++const standardShortcodes = new Set([
++  ...Object.keys(emojiData.emojis),
++  ...Object.keys(emojiData.aliases),
++]);
++const localShortcodes = new Set(initialState?.compose?.custom_emoji_shortcodes);
++
++export function countEmojiText(
++  text: string,
++  customShortcodes: ReadonlySet<string> = localShortcodes,
++) {
++  // Consume a colon preceded by an ASCII word character as literal text.
++  // This avoids lookbehind and leaves adjacent :one::two: tokens independent.
++  const normalized = text.replace(
++    /[A-Za-z0-9_]:|:([A-Za-z0-9_+-]+):(?![A-Za-z0-9_])/g,
++    (token: string, code?: string) =>
++      code && (standardShortcodes.has(code) || customShortcodes.has(code))
++        ? 'x'
++        : token,
++  );
++  return length(normalized);
++}
+diff --git a/app/javascript/mastodon/features/onboarding/profile.tsx b/app/javascript/mastodon/features/onboarding/profile.tsx
+index 1b73badf19..a942b878b6 100644
+--- a/app/javascript/mastodon/features/onboarding/profile.tsx
++++ b/app/javascript/mastodon/features/onboarding/profile.tsx
+@@ -11,6 +11,8 @@ import { Badge } from '@/mastodon/components/badge';
+ import { Button } from '@/mastodon/components/button';
+ import { Column } from '@/mastodon/components/column';
+ import { ColumnHeader } from '@/mastodon/components/column_header';
++import { profileNoteLength } from '@/mastodon/features/account_edit/note_length';
++import { countEmojiText } from '@/mastodon/features/emoji/text_length';
+ import AddPhotoAlternateIcon from '@/material-icons/400-24px/add_photo_alternate.svg?react';
+ import EditIcon from '@/material-icons/400-24px/edit.svg?react';
+ import { updateAccount } from 'mastodon/actions/accounts';
+@@ -77,6 +79,10 @@ export const Profile: React.FC<{
+       state.server.server.item?.configuration.accounts.max_display_name_length,
+   );
+ 
++  const maxNoteLength = useAppSelector(
++    (state) => state.server.server.item?.configuration.accounts.max_note_length,
++  );
++
+   const handleDisplayNameChange = useCallback(
+     (e: React.ChangeEvent<HTMLInputElement>) => {
+       setDisplayName(e.target.value);
+@@ -218,7 +224,6 @@ export const Profile: React.FC<{
+ 
+         <FormStack>
+           <TextInputField
+-            maxLength={maxDisplayNameLength ?? 40}
+             label={
+               <FormattedMessage
+                 id='onboarding.profile.display_name'
+@@ -238,7 +243,6 @@ export const Profile: React.FC<{
+           />
+ 
+           <TextAreaField
+-            maxLength={500}
+             label={
+               <FormattedMessage
+                 id='onboarding.profile.note'
+@@ -293,6 +297,10 @@ export const Profile: React.FC<{
+             color='accent'
+             onClick={handleSubmit}
+             loading={isSaving}
++            disabled={
++              countEmojiText(displayName) > (maxDisplayNameLength ?? 40) ||
++              profileNoteLength(note) > (maxNoteLength ?? 500)
++            }
+           >
+             <FormattedMessage
+               id='onboarding.profile.finish'
+diff --git a/app/javascript/mastodon/initial_state.ts b/app/javascript/mastodon/initial_state.ts
+index ffacc3300b..0902773880 100644
+--- a/app/javascript/mastodon/initial_state.ts
++++ b/app/javascript/mastodon/initial_state.ts
+@@ -72,6 +72,7 @@ interface InitialStateWrapstodon {
+ }
+ 
+ interface InitialStateCompose {
++  custom_emoji_shortcodes?: string[];
+   text: string;
+   default_privacy?: string;
+   default_sensitive?: boolean;
+diff --git a/app/javascript/mastodon/reducers/slices/composer.ts b/app/javascript/mastodon/reducers/slices/composer.ts
+index b3bbe850e7..cfd6edb8ee 100644
+--- a/app/javascript/mastodon/reducers/slices/composer.ts
++++ b/app/javascript/mastodon/reducers/slices/composer.ts
+@@ -2,8 +2,6 @@ import { createSlice, isAction } from '@reduxjs/toolkit';
+ import type { PayloadAction } from '@reduxjs/toolkit';
+ import { isList } from 'immutable';
+ 
+-import { length } from 'stringz';
+-
+ import {
+   changeCompose,
+   clearComposeSuggestions,
+@@ -28,7 +26,10 @@ import type {
+   ApiStatusJSON,
+   StatusVisibility,
+ } from '@/mastodon/api_types/statuses';
+-import { countableText, statusCharacterLimit } from '@/mastodon/features/compose/util/counter';
++import {
++  statusCharacterLimit,
++  statusTextLength,
++} from '@/mastodon/features/compose/util/counter';
+ import {
+   createAppSelector,
+   createAppThunk,
+@@ -339,18 +340,24 @@ export const submitComposer = createAppThunk(
+ 
+     const { compose, meta, statuses, server, settings } = getState();
+ 
+-    const text =
+-      (compose.get('text') as string) + (compose.get('spoiler_text') as string);
++    const text = compose.get('text') as string;
++    const warning = compose.get('spoiler')
++      ? (compose.get('spoiler_text') as string)
++      : '';
+ 
+     const attachments = compose.get('media_attachments');
+-    if (!text.trim() && isList(attachments) && attachments.isEmpty()) {
++    if (
++      !(text + warning).trim() &&
++      isList(attachments) &&
++      attachments.isEmpty()
++    ) {
+       dispatch(composerSlice.actions.addError('empty'));
+     }
+ 
+     const maxChars = statusCharacterLimit(
+       server.server.item?.configuration.statuses.max_characters,
+     );
+-    const textLength = length(countableText(text));
++    const textLength = statusTextLength(text, warning);
+     if (textLength > maxChars) {
+       dispatch(composerSlice.actions.addError('too-long'));
+     }
+diff --git a/app/lib/emoji_text_length.rb b/app/lib/emoji_text_length.rb
+new file mode 100644
+index 0000000000..6403be6bd2
+--- /dev/null
++++ b/app/lib/emoji_text_length.rb
+@@ -0,0 +1,49 @@
++# frozen_string_literal: true
++
++module EmojiTextLength
++  # The web emoji picker uses this same catalogue, including its aliases.
++  STANDARD_SHORTCODES = JSON.parse(Rails.root.join('app/javascript/mastodon/features/emoji/emoji_data.json').read)
++                            .values_at('emojis', 'aliases').flat_map(&:keys).to_set.freeze
++  SHORTCODE = /(?<![A-Za-z0-9_]):([A-Za-z0-9_+-]+):(?![A-Za-z0-9_])/
++
++  module_function
++
++  def count(*fields)
++    codes = local_codes(fields)
++    fields.sum { |text| normalized(text, codes).each_grapheme_cluster.size }
++  end
++
++  def truncate(text, limit)
++    return text if text.length <= limit
++
++    # Map the grapheme cutoff in the normalized text back to the original spelling.
++    replacements = []
++    removed = 0
++    plain = normalized(text, local_codes([text])) do |offset, token|
++      replacements << [offset - removed, token.length - 1]
++      removed += token.length - 1
++    end
++    prefix = plain.each_grapheme_cluster.take(limit).join
++    return text if prefix.length == plain.length
++
++    raw_length = prefix.length + replacements.sum { |offset, extra| offset < prefix.length ? extra : 0 }
++    text[0, raw_length]
++  end
++
++  def local_codes(fields)
++    candidates = fields.flat_map { |field| field.scan(SHORTCODE).flatten }.uniq.reject { |code| STANDARD_SHORTCODES.include?(code) }
++    return Set.new if candidates.empty?
++
++    CustomEmoji.local.enabled.where(shortcode: candidates).pluck(:shortcode).to_set
++  end
++
++  def normalized(text, codes)
++    text.gsub(SHORTCODE) do |token|
++      match = Regexp.last_match
++      next token unless STANDARD_SHORTCODES.include?(match[1]) || codes.include?(match[1])
++
++      yield match.begin(0), token if block_given?
++      'x'
++    end
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index dee5ce1907..7040506cd3 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -137,7 +137,7 @@ class Account < ApplicationRecord
+   # Local user validations
+   validates :username, format: { with: /\A[a-z0-9_]+\z/i }, length: { maximum: USERNAME_LENGTH_LIMIT }, if: -> { local? && will_save_change_to_username? && !actor_type_application? }
+   validates_with UnreservedUsernameValidator, if: -> { local? && will_save_change_to_username? && !actor_type_application? && !user&.bypass_registration_checks }
+-  validates :display_name, length: { maximum: DISPLAY_NAME_LENGTH_LIMIT }, if: -> { local? && will_save_change_to_display_name? }
++  validates :display_name, emoji_text_length: { maximum: DISPLAY_NAME_LENGTH_LIMIT }, if: -> { local? && will_save_change_to_display_name? }
+   validates :note, note_length: { maximum: NOTE_LENGTH_LIMIT }, if: -> { local? && will_save_change_to_note? }
+   validates :fields, length: { maximum: DEFAULT_FIELDS_SIZE }, if: -> { local? && will_save_change_to_fields? }
+   validates_with EmptyProfileFieldNamesValidator, if: -> { local? && will_save_change_to_fields? }
+diff --git a/app/models/account/field.rb b/app/models/account/field.rb
+index 4b3ccea9c4..acfb876efc 100644
+--- a/app/models/account/field.rb
++++ b/app/models/account/field.rb
+@@ -65,11 +65,8 @@ class Account::Field < ActiveModelSerializers::Model
+   private
+ 
+   def sanitize(str)
+-    str.strip[0, character_limit]
+-  end
+-
+-  def character_limit
+-    account.local? ? MAX_CHARACTERS_LOCAL : MAX_CHARACTERS_COMPAT
++    text = str.strip
++    account.local? ? EmojiTextLength.truncate(text, MAX_CHARACTERS_LOCAL) : text[0, MAX_CHARACTERS_COMPAT]
+   end
+ 
+   def extract_url_from_html
+diff --git a/app/serializers/initial_state_serializer.rb b/app/serializers/initial_state_serializer.rb
+index 9a3d2a2f84..f6d69d5c5e 100644
+--- a/app/serializers/initial_state_serializer.rb
++++ b/app/serializers/initial_state_serializer.rb
+@@ -59,6 +59,7 @@ class InitialStateSerializer < ActiveModel::Serializer
+       store[:me]                = object.current_account.id.to_s
+       store[:default_privacy]   = object.visibility || object_account_user.setting_default_privacy
+       store[:default_sensitive] = object_account_user.setting_default_sensitive
++      store[:custom_emoji_shortcodes] = CustomEmoji.local.enabled.pluck(:shortcode)
+       store[:default_language]  = object_account_user.preferred_posting_language
+       store[:default_quote_policy] = object_account_user.setting_default_quote_policy
+     end
+diff --git a/app/validators/emoji_text_length_validator.rb b/app/validators/emoji_text_length_validator.rb
+new file mode 100644
+index 0000000000..85b1708093
+--- /dev/null
++++ b/app/validators/emoji_text_length_validator.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class EmojiTextLengthValidator < ActiveModel::EachValidator
++  def validate_each(record, attribute, value)
++    maximum = options.fetch(:maximum)
++    record.errors.add(attribute, :too_long, count: maximum) if EmojiTextLength.count(value.to_s) > maximum
++  end
++end
+diff --git a/app/validators/note_length_validator.rb b/app/validators/note_length_validator.rb
+index 8a59be1c40..8f7e4a457d 100644
+--- a/app/validators/note_length_validator.rb
++++ b/app/validators/note_length_validator.rb
+@@ -8,7 +8,7 @@ class NoteLengthValidator < ActiveModel::EachValidator
+   private
+ 
+   def too_long?(value)
+-    countable_text(value).each_grapheme_cluster.size > options[:maximum]
++    EmojiTextLength.count(countable_text(value)) > options[:maximum]
+   end
+ 
+   def countable_text(value)
+diff --git a/app/validators/status_length_validator.rb b/app/validators/status_length_validator.rb
+index c7c5d741fd..8e7b0282d9 100644
+--- a/app/validators/status_length_validator.rb
++++ b/app/validators/status_length_validator.rb
+@@ -14,15 +14,7 @@ class StatusLengthValidator < ActiveModel::Validator
+   private
+ 
+   def too_long?(status)
+-    countable_length(combined_text(status)) > MAX_CHARS
+-  end
+-
+-  def countable_length(str)
+-    str.each_grapheme_cluster.size
+-  end
+-
+-  def combined_text(status)
+-    [status.spoiler_text, countable_text(status.text)].join
++    EmojiTextLength.count(countable_text(status.text), status.spoiler_text.to_s) > MAX_CHARS
+   end
+ 
+   def countable_text(str)
+diff --git a/spec/lib/emoji_text_length_spec.rb b/spec/lib/emoji_text_length_spec.rb
+new file mode 100644
+index 0000000000..117f9f971a
+--- /dev/null
++++ b/spec/lib/emoji_text_length_spec.rb
+@@ -0,0 +1,48 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe EmojiTextLength do
++  let!(:emoji) { Fabricate(:custom_emoji, shortcode: 'Local-cat', visible_in_picker: false) }
++
++  it 'counts shortcodes in the display name and bio' do
++    account = Fabricate.build(:account)
++    {
++      display_name: Account::DISPLAY_NAME_LENGTH_LIMIT,
++      note: Account::NOTE_LENGTH_LIMIT,
++    }.each do |attribute, limit|
++      value = ('한' * (limit - 2)) + ":wave::#{emoji.shortcode}:"
++      account.public_send(:"#{attribute}=", value)
++      account.validate
++      expect(account.errors[attribute]).to be_empty
++      account.public_send(:"#{attribute}=", value + '!')
++      account.validate
++      expect(account.errors.of_kind?(attribute, :too_long)).to be true
++    end
++  end
++
++  it 'counts literal shortcode text in avatar and header descriptions' do
++    account = Fabricate.build(:account)
++    {
++      avatar_description: Account::Avatar::MAX_DESCRIPTION_LENGTH,
++      header_description: Account::Header::MAX_DESCRIPTION_LENGTH,
++    }.each do |attribute, limit|
++      tokens = ":wave::#{emoji.shortcode}:"
++      value = ('한' * (limit - tokens.length)) + tokens
++      account.public_send(:"#{attribute}=", value)
++      account.validate
++      expect(account.errors[attribute]).to be_empty
++      account.public_send(:"#{attribute}=", value + '!')
++      account.validate
++      expect(account.errors.of_kind?(attribute, :too_long)).to be true
++    end
++  end
++
++  it 'preserves complete shortcodes and graphemes when clipping local field names and values' do
++    prefix = ('한' * 252) + ":wave::#{emoji.shortcode}:👩‍💻"
++    field = Account::Field.new(Fabricate.build(:account), { 'name' => prefix + '!', 'value' => prefix + '?' })
++    expect(field.name).to eq(prefix)
++    expect(field.value).to eq(prefix)
++    expect(described_class.count(':local-cat:', ':typo:')).to eq(17)
++  end
++end
+diff --git a/spec/validators/status_length_validator_spec.rb b/spec/validators/status_length_validator_spec.rb
+index 0d12078d70..87915bfd2f 100644
+--- a/spec/validators/status_length_validator_spec.rb
++++ b/spec/validators/status_length_validator_spec.rb
+@@ -71,6 +71,36 @@ RSpec.describe StatusLengthValidator do
+     it { is_expected.to_not allow_value(text).for(:text).with_message(too_long_message) }
+   end
+ 
++  describe 'emoji shortcode length' do
++    before do
++      Fabricate(:custom_emoji, shortcode: 'Blob-cat', visible_in_picker: false)
++      Fabricate(:custom_emoji, shortcode: 'blocked', disabled: true)
++      Fabricate(:custom_emoji, shortcode: 'remote', domain: 'elsewhere.example')
++    end
++
++    it 'counts adjacent default emoji, aliases and local emoji in both fields' do
++      subject.text = ('한' * 96) + ':wave::+1:'
++      subject.spoiler_text = ':Blob-cat::satisfied:'
++      expect(subject).to be_valid
++      subject.text += '!'
++      expect(subject).not_to be_valid
++    end
++
++    it 'counts unrecognized and incorrectly bounded tokens literally' do
++      %w(:typo: :blocked: :remote: :blob-cat: a:wave: :wave:a).each do |token|
++        subject.text = '한' * 98
++        subject.spoiler_text = token
++        expect(subject).not_to be_valid
++      end
++    end
++
++    it 'keeps a shortcode split across fields literal' do
++      subject.text = ('한' * 97) + ':wa'
++      subject.spoiler_text = 've:'
++      expect(subject).not_to be_valid
++    end
++  end
++
+   context 'with special character strings' do
+     let(:multibyte_emoji) { '✨' * described_class::MAX_CHARS }
+     let(:zwj_sequence) { '🏳️‍⚧️' * described_class::MAX_CHARS }

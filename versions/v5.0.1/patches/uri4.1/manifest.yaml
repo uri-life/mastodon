@@ -1,0 +1,4 @@
+inherits: v5.0.0+uri4.0
+
+excludes:
+  - fix-empty-profile-emoji-picker
