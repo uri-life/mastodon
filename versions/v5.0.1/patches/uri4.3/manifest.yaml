@@ -1,0 +1,25 @@
+inherits: v5.0.1+uri4.2
+
+features:
+  composer-mode.markdown:
+    name: Markdown Posts
+    description: |
+      Markdown 게시물의 웹 작성, 저장, 표시 및 연합을 지원합니다.
+    dependencies:
+      - composer-mode
+      - raw-content
+    dev-dependencies: []
+  mfm:
+    name: MFM
+    description: |
+      MFM 원문을 저장하고 웹에서 표시하며 ActivityPub에서 원문과 HTML을 주고받습니다.
+    dependencies:
+      - raw-content
+    dev-dependencies: []
+  raw-content:
+    name: Raw Content
+    description: |
+      등록된 형식의 게시물 원문과 미디어 타입을 REST API에 함께 제공합니다.
+    dependencies:
+      - status-content-type
+    dev-dependencies: []

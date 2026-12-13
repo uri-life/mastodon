@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sun, 13 Dec 2026 20:13:40 +0900
+Subject: [PATCH] Expose original status text and media type for opted-in
+ formats
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/actions/importer/normalizer.js b/app/javascript/mastodon/actions/importer/normalizer.js
+index 8548651..3e215b2 100644
+--- a/app/javascript/mastodon/actions/importer/normalizer.js
++++ b/app/javascript/mastodon/actions/importer/normalizer.js
+@@ -70,7 +70,13 @@ export function normalizeStatus(status, normalOldStatus, { bogusQuotePolicy = fa
+   // Only calculate these values when status first encountered and
+   // when the underlying values change. Otherwise keep the ones
+   // already in the reducer
+-  if (normalOldStatus && normalOldStatus.get('content') === normalStatus.content && normalOldStatus.get('spoiler_text') === normalStatus.spoiler_text) {
++  if (
++    normalOldStatus &&
++    normalOldStatus.get('content') === normalStatus.content &&
++    normalOldStatus.get('raw_content') === normalStatus.raw_content &&
++    normalOldStatus.get('raw_content_type') === normalStatus.raw_content_type &&
++    normalOldStatus.get('spoiler_text') === normalStatus.spoiler_text
++  ) {
+     normalStatus.search_index = normalOldStatus.get('search_index');
+     normalStatus.contentHtml = normalOldStatus.get('contentHtml');
+     normalStatus.spoilerHtml = normalOldStatus.get('spoilerHtml');
+diff --git a/app/javascript/mastodon/actions/importer/statuses.ts b/app/javascript/mastodon/actions/importer/statuses.ts
+index f34222a..df3e940 100644
+--- a/app/javascript/mastodon/actions/importer/statuses.ts
++++ b/app/javascript/mastodon/actions/importer/statuses.ts
+@@ -75,6 +75,8 @@ export function normalizeStatus(
+   // already in the reducer
+   if (
+     normalOldStatus?.content === normalStatus.content &&
++    normalOldStatus.raw_content === normalStatus.raw_content &&
++    normalOldStatus.raw_content_type === normalStatus.raw_content_type &&
+     normalOldStatus.spoiler_text === normalStatus.spoiler_text
+   ) {
+     normalStatus.search_index = normalOldStatus.search_index;
+diff --git a/app/javascript/mastodon/api_types/statuses.ts b/app/javascript/mastodon/api_types/statuses.ts
+index ff9b38b..467603d 100644
+--- a/app/javascript/mastodon/api_types/statuses.ts
++++ b/app/javascript/mastodon/api_types/statuses.ts
+@@ -109,6 +109,8 @@ export interface ApiStatusJSON {
+   content?: string;
+   text?: string;
+   content_type?: string;
++  raw_content?: string;
++  raw_content_type?: string;
+ 
+   reblog?: ApiStatusJSON;
+   application?: ApiStatusApplicationJSON;
+diff --git a/app/javascript/mastodon/models/status.ts b/app/javascript/mastodon/models/status.ts
+index eec92d9..2a09ff6 100644
+--- a/app/javascript/mastodon/models/status.ts
++++ b/app/javascript/mastodon/models/status.ts
+@@ -58,6 +58,8 @@ export interface StatusShape {
+   // Content
+   content: string;
+   contentHtml: string;
++  raw_content?: string;
++  raw_content_type?: string;
+   in_reply_to_account_id?: string;
+   in_reply_to_id?: string;
+   search_index?: string;
+diff --git a/app/serializers/rest/status_serializer.rb b/app/serializers/rest/status_serializer.rb
+index de389f4..d5fe1f0 100644
+--- a/app/serializers/rest/status_serializer.rb
++++ b/app/serializers/rest/status_serializer.rb
+@@ -17,6 +17,8 @@ class REST::StatusSerializer < ActiveModel::Serializer
+   attribute :pinned, if: :pinnable?
+   has_many :filtered, serializer: REST::FilterResultSerializer, if: :current_user?
+ 
++  attribute :raw_content, if: :raw_content_available?
++  attribute :raw_content_type, if: :raw_content_available?
+   attribute :content, unless: :source_requested?
+   attribute :text, if: :source_requested?
+   attribute :content_type, if: :source_requested?
+@@ -164,6 +166,18 @@ class REST::StatusSerializer < ActiveModel::Serializer
+       StatusRelationshipsPresenter::PINNABLE_VISIBILITIES.include?(object.visibility)
+   end
+ 
++  def raw_content_available?
++    Rails.configuration.x.raw_content_types.include?(object.content_type)
++  end
++
++  def raw_content
++    object.text
++  end
++
++  def raw_content_type
++    object.content_type
++  end
++
+   def source_requested?
+     instance_options[:source_requested]
+   end
+diff --git a/config/application.rb b/config/application.rb
+index 7972aad..9c8ab2d 100644
+--- a/config/application.rb
++++ b/config/application.rb
+@@ -99,6 +99,7 @@ module Mastodon
+     end
+ 
+     config.x.status_formatters = {}
++    config.x.raw_content_types = []
+     config.x.cache_buster = config_for(:cache_buster)
+     config.x.captcha = config_for(:captcha)
+     config.x.email = config_for(:email)
+diff --git a/spec/serializers/rest/status_serializer_spec.rb b/spec/serializers/rest/status_serializer_spec.rb
+index 1485122..ebc89aa 100644
+--- a/spec/serializers/rest/status_serializer_spec.rb
++++ b/spec/serializers/rest/status_serializer_spec.rb
+@@ -19,6 +19,22 @@ RSpec.describe REST::StatusSerializer do
+   let(:bob)   { Fabricate(:account, username: 'bob', domain: 'other.com') }
+   let(:status) { Fabricate(:status, account: alice) }
+ 
++  it 'omits both raw fields by default' do
++    expect(subject.keys).not_to include('raw_content')
++    expect(subject.keys).not_to include('raw_content_type')
++  end
++
++  context 'with an opted-in raw content type' do
++    before do
++      status.content_type = 'text/plain'
++      allow(Rails.configuration.x).to receive(:raw_content_types).and_return(['text/plain'])
++    end
++
++    it 'includes the original text and media type together' do
++      expect(subject).to include('raw_content' => status.text, 'raw_content_type' => 'text/plain')
++    end
++  end
++
+   context 'with a local status' do
+     context 'when source is requested' do
+       subject do

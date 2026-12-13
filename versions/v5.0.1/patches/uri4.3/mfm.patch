@@ -1,0 +1,2207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Fri, 11 Dec 2026 02:32:05 +0900
+Subject: [PATCH] Support MFM statuses on the web and over ActivityPub
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/Dockerfile b/Dockerfile
+index 0d80c25..8943ba3 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -378,6 +378,11 @@ ARG TARGETPLATFORM
+ # Copy Mastodon sources into final layer
+ COPY . /opt/mastodon/
+ 
++# The web and Sidekiq processes parse MFM on server-side render cache misses.
++COPY --from=node /usr/local/bin/node /usr/local/bin/node
++COPY --from=precompiler /opt/mastodon/node_modules/mfm-js /opt/mastodon/node_modules/mfm-js
++COPY --from=precompiler /opt/mastodon/node_modules/@misskey-dev/emoji-data /opt/mastodon/node_modules/@misskey-dev/emoji-data
++
+ # Copy compiled assets to layer
+ COPY --from=precompiler /opt/mastodon/public/packs /opt/mastodon/public/packs
+ COPY --from=precompiler /opt/mastodon/public/assets /opt/mastodon/public/assets
+diff --git a/app/controllers/api/v1/statuses_controller.rb b/app/controllers/api/v1/statuses_controller.rb
+index 8db0fa7..0f4959e 100644
+--- a/app/controllers/api/v1/statuses_controller.rb
++++ b/app/controllers/api/v1/statuses_controller.rb
+@@ -4,6 +4,8 @@ class Api::V1::StatusesController < Api::BaseController
+   include Authorization
+   include Api::InteractionPoliciesConcern
+ 
++  rescue_from MfmFormatter::UnavailableError, with: :service_unavailable
++
+   before_action -> { authorize_if_got_token! :read, :'read:statuses' }, except: [:create, :update, :destroy]
+   before_action -> { doorkeeper_authorize! :write, :'write:statuses' }, only:   [:create, :update, :destroy]
+   before_action :require_user!, except:      [:index, :show]
+diff --git a/app/controllers/api/v1/timelines/base_controller.rb b/app/controllers/api/v1/timelines/base_controller.rb
+index e79eba7..9a5fc0d 100644
+--- a/app/controllers/api/v1/timelines/base_controller.rb
++++ b/app/controllers/api/v1/timelines/base_controller.rb
+@@ -5,6 +5,14 @@ class Api::V1::Timelines::BaseController < Api::BaseController
+ 
+   private
+ 
++  def render_timeline(relationships: StatusRelationshipsPresenter.new(@statuses, current_user&.account_id), **options)
++    render json: @statuses,
++           each_serializer: REST::StatusSerializer,
++           relationships: relationships,
++           mfm_rendered: helpers.render_mfm_batch(@statuses.filter_map(&:proper)),
++           **options
++  end
++
+   def pagination_collection
+     @statuses
+   end
+diff --git a/app/controllers/api/v1/timelines/home_controller.rb b/app/controllers/api/v1/timelines/home_controller.rb
+index 536d843..b46d400 100644
+--- a/app/controllers/api/v1/timelines/home_controller.rb
++++ b/app/controllers/api/v1/timelines/home_controller.rb
+@@ -16,10 +16,7 @@ class Api::V1::Timelines::HomeController < Api::V1::Timelines::BaseController
+ 
+     add_async_refresh_header(account_home_feed.async_refresh, retry_seconds: 5)
+ 
+-    render json: @statuses,
+-           each_serializer: REST::StatusSerializer,
+-           relationships: @relationships,
+-           status: account_home_feed.regenerating? ? 206 : 200
++    render_timeline relationships: @relationships, status: account_home_feed.regenerating? ? 206 : 200
+   end
+ 
+   private
+diff --git a/app/controllers/api/v1/timelines/link_controller.rb b/app/controllers/api/v1/timelines/link_controller.rb
+index 9e6ddd6..eb5d060 100644
+--- a/app/controllers/api/v1/timelines/link_controller.rb
++++ b/app/controllers/api/v1/timelines/link_controller.rb
+@@ -12,7 +12,7 @@ class Api::V1::Timelines::LinkController < Api::V1::Timelines::TopicController
+ 
+   def show
+     cache_if_unauthenticated!
+-    render json: @statuses, each_serializer: REST::StatusSerializer, relationships: StatusRelationshipsPresenter.new(@statuses, current_user&.account_id)
++    render_timeline
+   end
+ 
+   private
+diff --git a/app/controllers/api/v1/timelines/list_controller.rb b/app/controllers/api/v1/timelines/list_controller.rb
+index d8cdbdb..2e9b044 100644
+--- a/app/controllers/api/v1/timelines/list_controller.rb
++++ b/app/controllers/api/v1/timelines/list_controller.rb
+@@ -9,9 +9,7 @@ class Api::V1::Timelines::ListController < Api::V1::Timelines::BaseController
+   PERMITTED_PARAMS = %i(limit).freeze
+ 
+   def show
+-    render json: @statuses,
+-           each_serializer: REST::StatusSerializer,
+-           relationships: StatusRelationshipsPresenter.new(@statuses, current_user.account_id)
++    render_timeline
+   end
+ 
+   private
+diff --git a/app/controllers/api/v1/timelines/public_controller.rb b/app/controllers/api/v1/timelines/public_controller.rb
+index 670c3b0..24d71d6 100644
+--- a/app/controllers/api/v1/timelines/public_controller.rb
++++ b/app/controllers/api/v1/timelines/public_controller.rb
+@@ -9,7 +9,7 @@ class Api::V1::Timelines::PublicController < Api::V1::Timelines::BaseController
+   def show
+     cache_if_unauthenticated!
+     @statuses = load_statuses
+-    render json: @statuses, each_serializer: REST::StatusSerializer, relationships: StatusRelationshipsPresenter.new(@statuses, current_user&.account_id)
++    render_timeline
+   end
+ 
+   private
+diff --git a/app/controllers/api/v1/timelines/tag_controller.rb b/app/controllers/api/v1/timelines/tag_controller.rb
+index dc3c6a7..db51c1d 100644
+--- a/app/controllers/api/v1/timelines/tag_controller.rb
++++ b/app/controllers/api/v1/timelines/tag_controller.rb
+@@ -9,7 +9,7 @@ class Api::V1::Timelines::TagController < Api::V1::Timelines::TopicController
+   def show
+     cache_if_unauthenticated!
+     @statuses = load_statuses
+-    render json: @statuses, each_serializer: REST::StatusSerializer, relationships: StatusRelationshipsPresenter.new(@statuses, current_user&.account_id)
++    render_timeline
+   end
+ 
+   private
+diff --git a/app/helpers/context_helper.rb b/app/helpers/context_helper.rb
+index 6c0a867..6e12f7e 100644
+--- a/app/helpers/context_helper.rb
++++ b/app/helpers/context_helper.rb
+@@ -9,6 +9,7 @@ module ContextHelper
+   }.freeze
+ 
+   CONTEXT_EXTENSION_MAP = {
++    misskey_content: { '_misskey_content' => 'https://misskey-hub.net/ns#_misskey_content' },
+     manually_approves_followers: { 'manuallyApprovesFollowers' => 'as:manuallyApprovesFollowers' },
+     sensitive: { 'sensitive' => 'as:sensitive' },
+     hashtag: { 'Hashtag' => 'as:Hashtag' },
+diff --git a/app/helpers/formatting_helper.rb b/app/helpers/formatting_helper.rb
+index ca22a71..faf2557 100644
+--- a/app/helpers/formatting_helper.rb
++++ b/app/helpers/formatting_helper.rb
+@@ -32,10 +32,16 @@ module FormattingHelper
+   module_function :extract_status_plain_text
+ 
+   def status_content_format(status, **options)
+-    quoted_status = status.quote&.quoted_status if status.local?
+-    defaults = { preloaded_accounts: [status.account] + (status.respond_to?(:active_mentions) ? status.active_mentions.map(&:account) : []), quoted_status: quoted_status, content_type: status.effective_content_type }
++    html_aware_format(status.text, status.local?, status_content_options(status).merge(options))
++  end
++
++  def render_mfm_batch(statuses)
++    formatters = statuses.filter_map do |status|
++      next unless status.content_type == MfmFormatter::MEDIA_TYPE && status.text.present?
+ 
+-    html_aware_format(status.text, status.local?, defaults.merge(options))
++      MfmFormatter.new(status.text, preloaded_accounts: status_format_accounts(status))
++    end
++    MfmFormatter.render_batch(formatters)
+   end
+ 
+   def rss_status_content_format(status)
+@@ -64,6 +70,18 @@ module FormattingHelper
+ 
+   private
+ 
++  def status_content_options(status)
++    {
++      preloaded_accounts: status_format_accounts(status),
++      quoted_status: status.local? ? status.quote&.quoted_status : nil,
++      content_type: status.effective_content_type,
++    }
++  end
++
++  def status_format_accounts(status)
++    [status.account] + (status.respond_to?(:active_mentions) ? status.active_mentions.map(&:account) : [])
++  end
++
+   def wrapped_status_content_format(status)
+     safe_join [
+       rss_content_preroll(status),
+diff --git a/app/javascript/mastodon/components/status/content.stories.tsx b/app/javascript/mastodon/components/status/content.stories.tsx
+index 4f8d0f1..74f02a7 100644
+--- a/app/javascript/mastodon/components/status/content.stories.tsx
++++ b/app/javascript/mastodon/components/status/content.stories.tsx
+@@ -1,13 +1,17 @@
+ import type { Meta, StoryObj } from '@storybook/react-vite';
+-import { fn } from 'storybook/test';
++import { expect, fn } from 'storybook/test';
+ 
+ import type { StatusTranslation } from '@/mastodon/models/status';
+ import { statusFactoryState } from '@/testing/factories';
+ 
+ import { StatusContent } from './content';
++import { StatusHashtagBar } from './hashtag_bar';
++import { computeHashtagBarForStatus } from './hashtag_utils';
+ 
+ interface StatusContentProps {
+   text: string;
++  mfm?: string;
++  tags?: string[];
+   collapsible: boolean;
+   clickable: boolean;
+   translatable: boolean;
+@@ -21,6 +25,10 @@ const meta = {
+   title: 'Components/Status/StatusContent',
+   render(args) {
+     const status = statusFactoryState();
++    if (args.mfm) {
++      status.raw_content = args.mfm;
++      status.raw_content_type = 'text/x.misskeymarkdown';
++    }
+     if (args.translatedTo) {
+       status.translation = {
+         contentHtml: `${args.text}<p><em>(in ${args.translatedTo})</em></p>`,
+@@ -33,14 +41,26 @@ const meta = {
+       } satisfies StatusTranslation;
+     }
+ 
++    if (args.tags) {
++      status.tags = args.tags.map((name) => ({ name, url: '/tags/' + name }));
++      status.contentHtml = args.text;
++    }
++    const display = computeHashtagBarForStatus(status);
++
+     return (
+       <div style={{ width: 'min(600px, 80vw)' }}>
+         <StatusContent
+           status={status}
++          statusContent={display.statusContent}
++          mfmContent={display.mfmContent}
+           collapsible={args.collapsible}
+           onClick={args.clickable ? onClickFn : undefined}
+           onTranslate={args.translatable ? onTranslateFn : undefined}
+         />
++        <StatusHashtagBar
++          hashtags={display.hashtagsInBar}
++          accountId={status.account}
++        />
+       </div>
+     );
+   },
+@@ -114,3 +134,53 @@ export const Translated: Story = {
+     translatedTo: 'fr',
+   },
+ };
++
++export const Mfm: Story = {
++  args: { mfm: '$[spin Spin] $[ruby 漢字 かんじ]' },
++  async play({ canvas, canvasElement }) {
++    await expect(await canvas.findByText('Spin')).toBeVisible();
++    await expect(canvasElement.querySelector('.spin')).toBeInTheDocument();
++    await expect(canvasElement.querySelector('ruby rt')).toHaveTextContent(
++      'かんじ',
++    );
++  },
++};
++
++export const TranslatedMfm: Story = {
++  args: { mfm: '$[spin Original]', text: 'Translation', translatedTo: 'en' },
++  async play({ canvas }) {
++    await expect(await canvas.findByText('Translation')).toBeVisible();
++    await expect(canvas.queryByText('Original')).not.toBeInTheDocument();
++  },
++};
++
++export const MfmHashtags: Story = {
++  args: {
++    mfm: '$[spin Spin] #inline\n\n#trailing',
++    text: '<i>Spin</i> <a class="hashtag" rel="tag" href="/tags/inline">#inline</a><br><br><a class="hashtag" rel="tag" href="/tags/trailing">#trailing</a>',
++    tags: ['inline', 'trailing'],
++  },
++  async play({ canvas, canvasElement }) {
++    await expect(await canvas.findByText('Spin')).toBeVisible();
++    await expect(canvasElement.querySelector('.spin')).toBeInTheDocument();
++    await expect(canvas.getAllByText('#inline')).toHaveLength(1);
++    await expect(canvas.getAllByText('#trailing')).toHaveLength(1);
++    await expect(canvas.getByRole('button', { name: '#trailing' })).toBeVisible();
++  },
++};
++
++export const MfmInlineHashtag: Story = {
++  args: {
++    mfm: '$[spin Spin]\n@reader@md.mdfed.test #連合',
++    text: '<i>Spin</i><br><a class="u-url mention" href="/@reader">@reader@md.mdfed.test</a> <a class="hashtag" rel="tag" href="/tags/連合">#連合</a>',
++    tags: ['連合'],
++  },
++  async play({ canvas, canvasElement }) {
++    await expect(await canvas.findByText('Spin')).toBeVisible();
++    await expect(canvasElement.querySelector('.spin')).toBeInTheDocument();
++    await expect(canvas.getAllByText('#連合')).toHaveLength(1);
++    await expect(
++      canvasElement.querySelector('a[href^="/tags/"]'),
++    ).toHaveTextContent('#連合');
++  },
++};
+diff --git a/app/javascript/mastodon/components/status/content.tsx b/app/javascript/mastodon/components/status/content.tsx
+index ffacd2d..cf13dd7 100644
+--- a/app/javascript/mastodon/components/status/content.tsx
++++ b/app/javascript/mastodon/components/status/content.tsx
+@@ -17,6 +17,7 @@ import { EmojiHTML } from '../emoji/html';
+ 
+ import classes from './content.module.scss';
+ import { useHandlersForStatus } from './hooks';
++import { MfmBody } from './mfm_body';
+ 
+ const MAX_LINES = 35;
+ 
+@@ -24,6 +25,7 @@ export const StatusContent: React.FC<
+   {
+     status: Omit<StatusShape | ExpandedStatusShape, 'reblog'>;
+     statusContent?: string;
++    mfmContent?: string;
+     onTranslate?: () => void;
+     onReadMore?: () => void;
+     collapsible?: boolean;
+@@ -31,6 +33,7 @@ export const StatusContent: React.FC<
+ > = ({
+   status,
+   statusContent,
++  mfmContent,
+   onTranslate,
+   onReadMore,
+   collapsible,
+@@ -78,15 +81,22 @@ export const StatusContent: React.FC<
+         ref={onRef}
+         style={style}
+       >
+-        {text.trim().length > 0 && (
+-          <EmojiHTML
+-            className={classes.text}
+-            lang={language}
+-            htmlString={text}
+-            extraEmojis={status.emojis}
+-            {...htmlHandlers}
+-          />
+-        )}
++        <MfmBody
++          status={status}
++          text={mfmContent}
++          className={classes.text}
++          lang={language}
++        >
++          {text.trim().length > 0 && (
++            <EmojiHTML
++              className={classes.text}
++              lang={language}
++              htmlString={text}
++              extraEmojis={status.emojis}
++              {...htmlHandlers}
++            />
++          )}
++        </MfmBody>
+ 
+         {children}
+       </div>
+diff --git a/app/javascript/mastodon/components/status/hashtag_utils.test.ts b/app/javascript/mastodon/components/status/hashtag_utils.test.ts
+new file mode 100644
+index 0000000..32807ff
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/hashtag_utils.test.ts
+@@ -0,0 +1,94 @@
++import { computeHashtagBarForStatus } from './hashtag_utils';
++
++const link = (name: string) =>
++  `<a rel="tag" class="hashtag" href="/tags/${name}">#${name}</a>`;
++const base = {
++  tags: ['federation', 'Tag', 'extra'].map((name) => ({
++    name,
++    url: '/tags/' + name,
++  })),
++  media_attachments: [],
++};
++
++describe('MFM hashtag placement', () => {
++  test.each(['text/plain', undefined])('uses HTML for %s', (type) => {
++    const result = computeHashtagBarForStatus({
++      ...base,
++      raw_content_type: type,
++      raw_content: '$[spin Original]',
++      contentHtml: '<p>Fallback</p>',
++    });
++    expect(result.mfmContent).toBeUndefined();
++  });
++
++  test.each([
++    ['@reader #federation', '@reader ' + link('federation')],
++    ['body\n#federation', 'body<br>' + link('federation')],
++    ['#federation', link('federation')],
++    ['**#federation**', '<b>' + link('federation') + '</b>'],
++  ])('keeps visible tags inline for %s', (source, html) => {
++    const result = computeHashtagBarForStatus({
++      ...base,
++      raw_content_type: 'text/x.misskeymarkdown',
++      raw_content: source,
++      contentHtml: html,
++    });
++    expect(result).toEqual({
++      mfmContent: source,
++      statusContent: html,
++      hashtagsInBar: ['Tag', 'extra'],
++    });
++  });
++
++  it('moves a final tag paragraph and deduplicates against earlier occurrences', () => {
++    const html =
++      link('federation') + '<br><br>' + link('federation') + ' ' + link('TaG');
++    expect(
++      computeHashtagBarForStatus({
++        ...base,
++        raw_content_type: 'text/x.misskeymarkdown',
++        raw_content: '#federation\r\n\r\n#federation #TaG  ',
++        contentHtml: html,
++      }),
++    ).toEqual({
++      mfmContent: '#federation',
++      statusContent: link('federation'),
++      hashtagsInBar: ['extra', 'TaG'],
++    });
++  });
++
++  it('keeps literal hashtag text intact and metadata-only tags in the bar', () => {
++    const source = 'body\n\n`#Tag`';
++    expect(
++      computeHashtagBarForStatus({
++        ...base,
++        raw_content_type: 'text/x.misskeymarkdown',
++        raw_content: source,
++        contentHtml: 'body<br><br><code>#Tag</code>',
++      }),
++    ).toMatchObject({
++      mfmContent: source,
++      hashtagsInBar: ['federation', 'Tag', 'extra'],
++    });
++  });
++
++  it('uses the same media and CW exception as the HTML path', () => {
++    // Placement depends only on whether the attachment array is empty.
++    const media_attachments = new Array<never>(1);
++    for (const spoiler_text of ['', 'CW']) {
++      const options = { ...base, media_attachments, spoiler_text };
++      const mfm = computeHashtagBarForStatus({
++        ...options,
++        raw_content_type: 'text/x.misskeymarkdown',
++        raw_content: '#Tag',
++        contentHtml: link('Tag'),
++      });
++      const html = computeHashtagBarForStatus({
++        ...options,
++        contentHtml: '<p>' + link('Tag') + '</p>',
++      });
++      expect(mfm.hashtagsInBar).toEqual(html.hashtagsInBar);
++      expect(mfm.mfmContent).toBe(spoiler_text ? '#Tag' : '');
++    }
++  });
++});
+diff --git a/app/javascript/mastodon/components/status/hashtag_utils.ts b/app/javascript/mastodon/components/status/hashtag_utils.ts
+index 6e718b9..9540aa3 100644
+--- a/app/javascript/mastodon/components/status/hashtag_utils.ts
++++ b/app/javascript/mastodon/components/status/hashtag_utils.ts
+@@ -2,6 +2,8 @@ import { groupBy, minBy } from 'lodash';
+ 
+ import type { StatusShape } from '@/mastodon/models/status';
+ 
++import { getMfmSource } from './mfm_utils';
++
+ function normalizeHashtag(hashtag: string) {
+   return (
+     !!hashtag && hashtag.startsWith('#') ? hashtag.slice(1) : hashtag
+@@ -66,17 +68,102 @@ function localeAwareInclude(collection: string[], value: string) {
+   );
+ }
+ 
++type HashtagStatus = Pick<
++  StatusShape,
++  | 'tags'
++  | 'media_attachments'
++  | 'spoiler_text'
++  | 'translation'
++  | 'contentHtml'
++  | 'raw_content'
++  | 'raw_content_type'
++>;
++
++function canMoveTagLine(status: HashtagStatus, hasOtherContent: boolean) {
++  return (
++    hasOtherContent ||
++    (status.media_attachments.length > 0 && !status.spoiler_text)
++  );
++}
++
++// The MFM formatter separates lines with top-level <br> elements. Only its
++// hashtag anchors represent MFM hashtag tokens (code and plain spans do not).
++function computeMfmHashtagBar(status: HashtagStatus, source: string) {
++  const template = document.createElement('template');
++  template.innerHTML = status.contentHtml;
++  const fragment = template.content;
++  const selector = 'a.hashtag[rel~="tag"]';
++  const tagNames = status.tags.map((tag) => tag.name);
++  const readTags = (part: DocumentFragment) =>
++    Array.from(part.querySelectorAll(selector), (a) =>
++      normalizeHashtag(a.textContent),
++    );
++
++  let mfmContent = source;
++  let statusContent = status.contentHtml;
++  const moved: string[] = [];
++  const whitespace = (node: Node) =>
++    node.nodeType === Node.TEXT_NODE && !node.textContent?.trim();
++  const trimBreaks = () => {
++    while (
++      fragment.lastChild &&
++      (fragment.lastChild instanceof HTMLBRElement ||
++        whitespace(fragment.lastChild))
++    ) {
++      fragment.lastChild.remove();
++    }
++  };
++  trimBreaks();
++
++  const line = document.createDocumentFragment();
++  while (fragment.lastChild && !(fragment.lastChild instanceof HTMLBRElement)) {
++    line.prepend(fragment.lastChild);
++  }
++  trimBreaks();
++
++  const text = source.trimEnd();
++  const lineStart =
++    Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1;
++  // Mastodon's plain-text formatter starts a new paragraph at a blank line.
++  // A single break inside a paragraph keeps its hashtags inline.
++  const prefix = text.slice(0, lineStart);
++  const hasBody = !!prefix.trim();
++  const canMove =
++    canMoveTagLine(status, hasBody) &&
++    (!hasBody || prefix.replace(/\r\n?/g, '\n').endsWith('\n\n')) &&
++    text.slice(lineStart).trim() === line.textContent.trim() &&
++    Array.from(line.childNodes).every(
++      (node) =>
++        whitespace(node) ||
++        (node instanceof HTMLAnchorElement &&
++          node.matches(selector) &&
++          localeAwareInclude(tagNames, normalizeHashtag(node.textContent))),
++    );
++
++  const lastTags = readTags(line);
++  if (canMove && lastTags.length > 0) {
++    mfmContent = prefix.trimEnd();
++    statusContent = template.innerHTML;
++    moved.push(...lastTags);
++  } else {
++    fragment.append(line);
++  }
++
++  const remaining = readTags(fragment);
++  const allTags = [...remaining, ...moved];
++  const outOfBand = tagNames.filter((tag) => !localeAwareInclude(allTags, tag));
++  return {
++    statusContent,
++    mfmContent,
++    hashtagsInBar: uniqueHashtagsWithCaseHandling([
++      ...outOfBand,
++      ...moved.filter((tag) => !localeAwareInclude(remaining, tag)),
++    ]),
++  };
++}
++
+ // We use an intermediate function here to make it easier to test
+-export function computeHashtagBarForStatus(
+-  status: Pick<
+-    StatusShape,
+-    | 'tags'
+-    | 'media_attachments'
+-    | 'spoiler_text'
+-    | 'translation'
+-    | 'contentHtml'
+-  >,
+-) {
++export function computeHashtagBarForStatus(status: HashtagStatus) {
+   let statusContent = status.translation?.contentHtml ?? status.contentHtml;
+ 
+   const tagNames = status.tags.map((tag) => tag.name);
+@@ -84,11 +171,16 @@ export function computeHashtagBarForStatus(
+   // this is returned if we stop the processing early, it does not change what is displayed
+   const defaultResult = {
+     statusContent,
++    mfmContent: undefined,
+     hashtagsInBar: [],
+   };
+ 
+   // return early if this status does not have any tags
+   if (tagNames.length === 0) return defaultResult;
++  const source = getMfmSource(status);
++  if (source) {
++    return computeMfmHashtagBar(status, source);
++  }
+ 
+   const template = document.createElement('template');
+   template.innerHTML = statusContent.trim();
+@@ -146,11 +238,8 @@ export function computeHashtagBarForStatus(
+   });
+ 
+   const isOnlyOneLine = contentWithoutLastLine.content.childElementCount === 0;
+-  const hasMedia = status.media_attachments.length > 0;
+-  const hasSpoiler = !!status.spoiler_text;
+-
+-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- due to https://github.com/microsoft/TypeScript/issues/9998
+-  if (onlyHashtags && ((hasMedia && !hasSpoiler) || !isOnlyOneLine)) {
++  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- TypeScript does not track the forEach assignment above
++  if (onlyHashtags && canMoveTagLine(status, !isOnlyOneLine)) {
+     // if the last line only contains hashtags, and we either:
+     // - have other content in the status
+     // - dont have other content, but a media and no CW. If it has a CW, then we do not remove the content to avoid having an empty content behind the CW button
+@@ -161,6 +250,7 @@ export function computeHashtagBarForStatus(
+ 
+   return {
+     statusContent,
++    mfmContent: undefined,
+     hashtagsInBar: uniqueHashtagsWithCaseHandling(hashtagsInBar),
+   };
+ }
+diff --git a/app/javascript/mastodon/components/status/hooks.ts b/app/javascript/mastodon/components/status/hooks.ts
+index 67e7bbe..30196a4 100644
+--- a/app/javascript/mastodon/components/status/hooks.ts
++++ b/app/javascript/mastodon/components/status/hooks.ts
+@@ -66,6 +66,7 @@ import {
+   StatusReplyAllIcon,
+   StatusReplyIcon,
+ } from './icons';
++import { getMfmSource } from './mfm_utils';
+ import type { StatusContextType, StatusVariant } from './types';
+ 
+ export const StatusContext = createContext<{
+@@ -456,9 +457,11 @@ export function useTextForScreenReader({
+     let contentText = spoilerText;
+     if (!status.hidden) {
+       contentText = '';
+-      for (const paragraph of domParser
+-        .parseFromString(contentHtml, 'text/html')
+-        .querySelectorAll('p')) {
++      const body = domParser.parseFromString(contentHtml, 'text/html').body;
++      const paragraphs = getMfmSource(status)
++        ? [body]
++        : body.querySelectorAll('p');
++      for (const paragraph of paragraphs) {
+         const text = paragraph.textContent.trim();
+         if (text) {
+           contentText += ` ${text}`;
+diff --git a/app/javascript/mastodon/components/status/index.tsx b/app/javascript/mastodon/components/status/index.tsx
+index 9cf1226..2f896fd 100644
+--- a/app/javascript/mastodon/components/status/index.tsx
++++ b/app/javascript/mastodon/components/status/index.tsx
+@@ -106,7 +106,11 @@ export const Status: React.FC<StatusProps> = ({
+     reblogAcct: parent?.account.acct,
+     isQuote: isQuotedPost,
+   });
+-  const { statusContent, hashtagsInBar = [] } = useMemo(
++  const {
++    statusContent,
++    mfmContent,
++    hashtagsInBar = [],
++  } = useMemo(
+     (): Partial<ReturnType<typeof computeHashtagBarForStatus>> =>
+       status ? computeHashtagBarForStatus(status) : {},
+     [status],
+@@ -237,6 +241,7 @@ export const Status: React.FC<StatusProps> = ({
+             <StatusContent
+               status={status}
+               statusContent={statusContent}
++              mfmContent={mfmContent}
+               onReadMore={onOpenCallback}
+               onTranslate={onTranslate}
+               collapsible={variant !== 'page'}
+diff --git a/app/javascript/mastodon/components/status/mfm.tsx b/app/javascript/mastodon/components/status/mfm.tsx
+new file mode 100644
+index 0000000..eed93fc
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/mfm.tsx
+@@ -0,0 +1,152 @@
++import { useMemo } from 'react';
++
++import type {
++  MfmEmojiCode,
++  MfmHashtag,
++  MfmMention,
++  MfmLink,
++  MfmUrl,
++  MfmSearch,
++} from 'mfm-js';
++import { MfmComponent, MfmRenderer } from 'mfm-renderer/react';
++import type { MfmSyntaxProps } from 'mfm-renderer/react';
++
++import type { ApiMentionJSON } from '@/mastodon/api_types/statuses';
++import { domain, reduceMotion } from '@/mastodon/initial_state';
++import type {
++  ExpandedStatusShape,
++  StatusShape,
++} from '@/mastodon/models/status';
++import { useAppSelector } from '@/mastodon/store';
++
++import { Emoji } from '../emoji';
++import { AnimateEmojiProvider, CustomEmojiProvider } from '../emoji/context';
++
++import { HandledLink } from './handled_link';
++
++import 'mfm-renderer/react/style.css';
++
++type MfmStatus = Pick<
++  StatusShape | ExpandedStatusShape,
++  'account' | 'emojis' | 'mentions'
++>;
++
++const EmojiCode = ({ token }: { token?: MfmEmojiCode['props'] }) => {
++  return token && <Emoji code={`:${token.name}:`} />;
++};
++
++function mentionFor(
++  token: MfmMention['props'],
++  authorHost: string | undefined,
++  mentions: ApiMentionJSON[],
++) {
++  const host = token.host ?? authorHost;
++  const acct =
++    host && host.toLowerCase() !== domain?.toLowerCase()
++      ? `${token.username}@${host}`
++      : token.username;
++  return mentions.find(
++    (mention) => mention.acct.toLowerCase() === acct.toLowerCase(),
++  );
++}
++
++function externalLink(
++  url: string | undefined,
++  label: React.ReactNode,
++  disabled: boolean,
++) {
++  if (disabled || !url || !/^https?:\/\//i.test(url)) return label;
++  return (
++    <a href={url} target='_blank' rel='nofollow noopener noreferrer'>
++      {label}
++    </a>
++  );
++}
++
++export const MfmContent = ({
++  status,
++  text,
++  linksDisabled = false,
++  ...props
++}: {
++  linksDisabled?: boolean;
++  status: MfmStatus;
++  text: string;
++  className?: string;
++  lang?: string;
++}) => {
++  const { account, emojis, mentions } = status;
++  const authorAcct = useAppSelector((state) =>
++    typeof account === 'string'
++      ? state.accounts.get(account)?.acct
++      : account.acct,
++  );
++  const authorHost = authorAcct?.split('@')[1];
++  const accountId = typeof account === 'string' ? account : account.id;
++  const components = useMemo(
++    () => ({
++      EmojiCode,
++      Link({ token, children }: MfmSyntaxProps<MfmLink['props']>) {
++        const label = <MfmComponent tokens={children} />;
++        return externalLink(token?.url, label, linksDisabled);
++      },
++      Url({ token }: MfmSyntaxProps<MfmUrl['props']>) {
++        return externalLink(token?.url, token?.url, linksDisabled);
++      },
++      Search({ token }: MfmSyntaxProps<MfmSearch['props']>) {
++        return (
++          token &&
++          externalLink(
++            'https://www.google.com/search?q=' +
++              encodeURIComponent(token.query),
++            token.content,
++            linksDisabled,
++          )
++        );
++      },
++
++      Mention({ token }: { token?: MfmMention['props'] }) {
++        if (!token) return null;
++        if (linksDisabled) return token.acct;
++        const mention = mentionFor(token, authorHost, mentions);
++        return mention ? (
++          <HandledLink mention={mention} href={mention.url} text={token.acct}>
++            {token.acct}
++          </HandledLink>
++        ) : (
++          token.acct
++        );
++      },
++      Hashtag({ token }: { token?: MfmHashtag['props'] }) {
++        if (!token) return null;
++        const label = '#' + token.hashtag;
++        if (linksDisabled) return label;
++        return (
++          <HandledLink
++            hashtagAccountId={accountId}
++            href={'/tags/' + encodeURIComponent(token.hashtag)}
++            text={label}
++          >
++            {label}
++          </HandledLink>
++        );
++      },
++    }),
++    [authorHost, mentions, accountId, linksDisabled],
++  );
++
++  return (
++    <CustomEmojiProvider emojis={emojis}>
++      <AnimateEmojiProvider {...props}>
++        <MfmRenderer
++          text={text}
++          components={components}
++          animatedMfm={
++            !reduceMotion &&
++            !window.matchMedia('(prefers-reduced-motion: reduce)').matches
++          }
++        />
++      </AnimateEmojiProvider>
++    </CustomEmojiProvider>
++  );
++};
+diff --git a/app/javascript/mastodon/components/status/mfm_body.tsx b/app/javascript/mastodon/components/status/mfm_body.tsx
+new file mode 100644
+index 0000000..53c60cd
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/mfm_body.tsx
+@@ -0,0 +1,63 @@
++import { Component, lazy, Suspense } from 'react';
++
++import type {
++  ExpandedStatusShape,
++  StatusShape,
++} from '@/mastodon/models/status';
++
++import { getMfmSource } from './mfm_utils';
++
++const MfmContent = lazy(async () => ({
++  default: (await import('./mfm')).MfmContent,
++}));
++
++class RenderBoundary extends Component<
++  React.PropsWithChildren<{ fallback: React.ReactNode }>,
++  { failed: boolean }
++> {
++  state = { failed: false };
++
++  static getDerivedStateFromError() {
++    return { failed: true };
++  }
++
++  render() {
++    return this.state.failed ? this.props.fallback : this.props.children;
++  }
++}
++
++export const MfmBody = ({
++  status,
++  text = status.raw_content,
++  children,
++  ...props
++}: React.PropsWithChildren<{
++  status: Pick<
++    StatusShape | ExpandedStatusShape,
++    | 'raw_content'
++    | 'raw_content_type'
++    | 'account'
++    | 'language'
++    | 'mentions'
++    | 'emojis'
++    | 'translation'
++  >;
++  text?: string;
++  linksDisabled?: boolean;
++  className?: string;
++  lang?: string;
++}>) => {
++  if (!text || !getMfmSource(status)) return children;
++  return (
++    <RenderBoundary key={text} fallback={children}>
++      <Suspense fallback={children}>
++        <MfmContent
++          status={status}
++          text={text}
++          lang={status.language}
++          {...props}
++        />
++      </Suspense>
++    </RenderBoundary>
++  );
++};
+diff --git a/app/javascript/mastodon/components/status/mfm_utils.ts b/app/javascript/mastodon/components/status/mfm_utils.ts
+new file mode 100644
+index 0000000..9cf1d8e
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/mfm_utils.ts
+@@ -0,0 +1,11 @@
++import type { StatusShape } from '@/mastodon/models/status';
++
++export const MFM_MEDIA_TYPE = 'text/x.misskeymarkdown';
++
++export function getMfmSource(
++  status: Pick<StatusShape, 'raw_content' | 'raw_content_type' | 'translation'>,
++) {
++  return status.raw_content_type === MFM_MEDIA_TYPE && !status.translation
++    ? status.raw_content
++    : undefined;
++}
+diff --git a/app/javascript/mastodon/components/status/quote.tsx b/app/javascript/mastodon/components/status/quote.tsx
+index f413675..eb453e6 100644
+--- a/app/javascript/mastodon/components/status/quote.tsx
++++ b/app/javascript/mastodon/components/status/quote.tsx
+@@ -52,6 +52,7 @@ import {
+   useStatusHandlers,
+ } from './hooks';
+ import { StatusImage, StatusImageGrid } from './image';
++import { MfmBody } from './mfm_body';
+ import classes from './quote.module.scss';
+ import { accountStatusLinkProps, statusLink } from './utils';
+ 
+@@ -282,15 +283,17 @@ const QuotedStatusBody: React.FC<{
+     <>
+       {!!reply && <p className={classes.reply}>{reply}</p>}
+ 
+-      {text && (
+-        <EmojiHTML
+-          htmlString={text}
+-          extraEmojis={status.emojis}
+-          lang={status.translation?.language ?? status.language}
+-          onElement={onStatusLinksDisabled}
+-          extraArgs={status}
+-        />
+-      )}
++      <MfmBody status={status} linksDisabled>
++        {text && (
++          <EmojiHTML
++            htmlString={text}
++            extraEmojis={status.emojis}
++            lang={status.translation?.language ?? status.language}
++            onElement={onStatusLinksDisabled}
++            extraArgs={status}
++          />
++        )}
++      </MfmBody>
+ 
+       {poll && (
+         <div className={classes.spoiler}>
+diff --git a/app/javascript/mastodon/features/compose/components/reply.tsx b/app/javascript/mastodon/features/compose/components/reply.tsx
+index b64182a..57abd21 100644
+--- a/app/javascript/mastodon/features/compose/components/reply.tsx
++++ b/app/javascript/mastodon/features/compose/components/reply.tsx
+@@ -5,6 +5,7 @@ import { LinkedDisplayName } from '@/mastodon/components/display_name';
+ import { EmojiHTML } from '@/mastodon/components/emoji/html';
+ import { RelativeTimestamp } from '@/mastodon/components/relative_timestamp';
+ import { onStatusLinksDisabled } from '@/mastodon/components/status/hooks';
++import { MfmBody } from '@/mastodon/components/status/mfm_body';
+ import { statusLink } from '@/mastodon/components/status/utils';
+ import { selectAccountStatus } from '@/mastodon/selectors/statuses';
+ import { useAppSelector } from '@/mastodon/store';
+@@ -43,14 +44,16 @@ export const ComposeReply: React.FC = () => {
+       </figcaption>
+ 
+       <Link to={statusLink(status)} className={classes.replyText}>
+-        <EmojiHTML
+-          as='blockquote'
+-          cite={status.uri}
+-          htmlString={status.translation?.contentHtml ?? status.contentHtml}
+-          extraEmojis={status.emojis}
+-          lang={status.translation?.language ?? status.language}
+-          onElement={onStatusLinksDisabled}
+-        />
++        <MfmBody status={status} linksDisabled>
++          <EmojiHTML
++            as='blockquote'
++            cite={status.uri}
++            htmlString={status.translation?.contentHtml ?? status.contentHtml}
++            extraEmojis={status.emojis}
++            lang={status.translation?.language ?? status.language}
++            onElement={onStatusLinksDisabled}
++          />
++        </MfmBody>
+       </Link>
+     </figure>
+   );
+diff --git a/app/lib/activitypub/parser/status_parser.rb b/app/lib/activitypub/parser/status_parser.rb
+index 1418d22..d0cb004 100644
+--- a/app/lib/activitypub/parser/status_parser.rb
++++ b/app/lib/activitypub/parser/status_parser.rb
+@@ -225,9 +225,10 @@ class ActivityPub::Parser::StatusParser
+ 
+   def source
+     candidate = @object['source']
+-    return if converted_object_type? || !candidate.is_a?(Hash)
+-    return unless Rails.configuration.x.status_formatters.key?(candidate['mediaType']) && candidate['content'].is_a?(String)
++    return if converted_object_type?
++    return candidate if candidate.is_a?(Hash) && Rails.configuration.x.status_formatters.key?(candidate['mediaType']) && candidate['content'].is_a?(String)
+ 
+-    candidate
++    legacy_text = @object['_misskey_content']
++    { 'mediaType' => MfmFormatter::MEDIA_TYPE, 'content' => legacy_text } if legacy_text.is_a?(String)
+   end
+ end
+diff --git a/app/lib/mfm_formatter.rb b/app/lib/mfm_formatter.rb
+new file mode 100644
+index 0000000..0235788
+--- /dev/null
++++ b/app/lib/mfm_formatter.rb
+@@ -0,0 +1,97 @@
++# frozen_string_literal: true
++
++require 'timeout'
++
++class MfmFormatter < TextFormatter
++  MEDIA_TYPE = 'text/x.misskeymarkdown'
++  RUNNER = Rails.root.join('lib/mfm/render.mjs').to_s.freeze
++
++  BATCH_SIZE = 20
++  CACHE_TTL = 1.day
++  RUNNER_ERRORS = [IOError, SystemCallError, Timeout::Error, JSON::ParserError].freeze
++
++  class UnavailableError < StandardError; end
++
++  def self.entities(text)
++    return { 'mentions' => [], 'hashtags' => [] } if text.blank?
++
++    Rails.cache.fetch("mfm/entities/v1/#{Digest::SHA256.hexdigest(text)}", expires_in: CACHE_TTL) do
++      result = run({ text: text, entitiesOnly: true }.to_json)
++      raise IOError, 'Invalid MFM entity response' unless result.is_a?(Hash) && %w(mentions hashtags).all? { |key| result[key].is_a?(Array) }
++
++      result
++    end
++  rescue *RUNNER_ERRORS => e
++    Rails.logger.warn { "MFM entity extraction unavailable: #{e.class}" }
++    raise UnavailableError, 'MFM entity extraction unavailable'
++  end
++
++  def self.render_batch(formatters)
++    inputs = formatters.map(&:render_input).index_by { |input| cache_key(input) }
++    return {} if inputs.empty?
++
++    rendered = Rails.cache.read_multi(*inputs.keys)
++    inputs.except(*rendered.keys).each_slice(BATCH_SIZE) do |slice|
++      results = render_missing(slice.to_h)
++      rendered.merge!(results)
++      successful = results.compact
++      Rails.cache.write_multi(successful, expires_in: CACHE_TTL) unless successful.empty?
++    end
++    rendered
++  end
++
++  def self.render_missing(inputs)
++    results = run({ batch: inputs.values.map { |input| JSON.parse(input) } }.to_json)
++    raise IOError, 'Invalid MFM batch response' unless results.is_a?(Array) && results.size == inputs.size
++
++    inputs.keys.zip(results.map { |result| result if result.is_a?(String) }).to_h
++  rescue *RUNNER_ERRORS => e
++    Rails.logger.warn { "MFM batch renderer unavailable: #{e.class}" }
++    inputs.transform_values { nil }
++  end
++  private_class_method :render_missing
++
++  def self.cache_key(input)
++    "mfm/html/v1/#{Digest::SHA256.hexdigest(input)}"
++  end
++
++  def render_input
++    accounts = Array(options[:preloaded_accounts]).compact
++    mentions = accounts.to_h { |account| [account.acct.downcase, ActivityPub::TagManager.instance.url_for(account)] }
++    { text: text, origin: root_url, domain: Rails.configuration.x.local_domain, authorDomain: accounts.first&.domain, mentions: mentions }.to_json
++  end
++
++  def to_s
++    return super if text.blank?
++
++    input = render_input
++    key = self.class.cache_key(input)
++    html = (options[:mfm_rendered] || {}).fetch(key) do
++      Rails.cache.fetch(key, expires_in: CACHE_TTL) { self.class.run(input) }
++    end
++    return super if html.nil?
++
++    add_quote_fallback(html).html_safe # rubocop:disable Rails/OutputSafety
++  rescue *RUNNER_ERRORS => e
++    Rails.logger.warn { "MFM renderer unavailable: #{e.class}" }
++    super
++  end
++
++  def self.run(input)
++    output = IO.popen(['node', RUNNER], 'r+') do |io|
++      begin
++        Timeout.timeout(5) do
++          io.write(input)
++          io.close_write
++          io.read
++        end
++      rescue Timeout::Error
++        Process.kill('KILL', io.pid)
++        raise
++      end
++    end
++    raise IOError, 'MFM renderer failed' unless $?.success?
++
++    JSON.parse(output)
++  end
++end
+diff --git a/app/serializers/rest/status_serializer.rb b/app/serializers/rest/status_serializer.rb
+index d5fe1f0..67f9dde 100644
+--- a/app/serializers/rest/status_serializer.rb
++++ b/app/serializers/rest/status_serializer.rb
+@@ -88,7 +88,7 @@ class REST::StatusSerializer < ActiveModel::Serializer
+   end
+ 
+   def content
+-    status_content_format(object)
++    status_content_format(object, mfm_rendered: instance_options[:mfm_rendered])
+   end
+ 
+   def content_type
+diff --git a/config/initializers/mfm_formatter.rb b/config/initializers/mfm_formatter.rb
+new file mode 100644
+index 0000000..af63099
+--- /dev/null
++++ b/config/initializers/mfm_formatter.rb
+@@ -0,0 +1,5 @@
++# frozen_string_literal: true
++
++media_type = 'text/x.misskeymarkdown'
++Rails.configuration.x.status_formatters[media_type] = 'MfmFormatter'
++Rails.configuration.x.raw_content_types << media_type
+diff --git a/lib/mfm/render.mjs b/lib/mfm/render.mjs
+new file mode 100644
+index 0000000..51b7b4e
+--- /dev/null
++++ b/lib/mfm/render.mjs
+@@ -0,0 +1,147 @@
++// Server-side ActivityPub representation. Only renderer-owned markup is emitted.
++import { readFileSync } from 'node:fs';
++
++import { parse } from 'mfm-js';
++
++const entities = {
++  '&': '&amp;',
++  '<': '&lt;',
++  '>': '&gt;',
++  '"': '&quot;',
++  "'": '&#39;',
++};
++const escape = (value) => value.replace(/[&<>"']/g, (char) => entities[char]);
++
++function renderInput({ text, origin, domain, authorDomain, mentions, entitiesOnly }) {
++  const children = (node) => (node.children ?? []).map(render).join('');
++
++  function link(value, label, attributes = '') {
++    if (!URL.canParse(value)) return label;
++    const url = new URL(value);
++    if (!['http:', 'https:'].includes(url.protocol)) return label;
++    return `<a href="${escape(url.href)}"${attributes}>${label}</a>`;
++  }
++
++  function renderFunction(node) {
++    const value = node.children[0]?.props?.text ?? '';
++    if (node.props.name === 'unixtime') {
++      const date = new Date(Number.parseInt(value, 10) * 1000);
++      if (Number.isFinite(date.getTime())) {
++        const iso = date.toISOString();
++        return `<time datetime="${iso}">${iso}</time>`;
++      }
++    }
++    if (node.props.name === 'ruby') {
++      const last = node.children.at(-1);
++      const single = node.children.length === 1;
++      const [base, reading] = single
++        ? value.split(' ')
++        : [
++            node.children.slice(0, -1).map(render).join(''),
++            last?.props?.text?.trim(),
++          ];
++      if (base && reading) {
++        return `<ruby>${single ? escape(base) : base}<rp>(</rp><rt>${escape(reading)}</rt><rp>)</rp></ruby>`;
++      }
++    }
++    return `<i>${children(node)}</i>`;
++  }
++
++  const wrappers = {
++    bold: 'b',
++    italic: 'i',
++    strike: 'del',
++    small: 'small',
++    plain: 'span',
++    quote: 'blockquote',
++  };
++
++  function render(node) {
++    const props = node.props;
++    if (Object.hasOwn(wrappers, node.type)) {
++      const tag = wrappers[node.type];
++      return `<${tag}>${children(node)}</${tag}>`;
++    }
++    switch (node.type) {
++      case 'text':
++        return escape(props.text).replace(/\r\n|\r|\n/g, '<br />');
++      case 'fn':
++        return renderFunction(node);
++      case 'center':
++        return `<div style="text-align: center;">${children(node)}</div>`;
++      case 'emojiCode':
++        return `\u200b:${escape(props.name)}:\u200b`;
++      case 'unicodeEmoji':
++        return escape(props.emoji);
++      case 'inlineCode':
++        return `<code>${escape(props.code)}</code>`;
++      case 'blockCode':
++        return `<pre><code>${escape(props.code)}</code></pre>`;
++      case 'mathInline':
++        return `<code>${escape(props.formula)}</code>`;
++      case 'mathBlock':
++        return `<pre><code>${escape(props.formula)}</code></pre>`;
++      case 'hashtag':
++        return link(
++          new URL('/tags/' + encodeURIComponent(props.hashtag), origin),
++          '#' + escape(props.hashtag),
++          ' rel="tag" class="hashtag"',
++        );
++      case 'mention': {
++        const host = props.host ?? authorDomain;
++        const acct =
++          host && host.toLowerCase() !== domain.toLowerCase()
++            ? props.username + '@' + host
++            : props.username;
++        const href =
++          Object.hasOwn(mentions, acct.toLowerCase()) &&
++          mentions[acct.toLowerCase()];
++        return href
++          ? link(href, escape(props.acct), ' class="u-url mention"')
++          : escape(props.acct);
++      }
++      case 'link':
++        return link(props.url, children(node));
++      case 'url':
++        return link(props.url, escape(props.url));
++      case 'search':
++        return link(
++          'https://www.google.com/search?q=' + encodeURIComponent(props.query),
++          escape(props.content),
++        );
++      default:
++        return children(node);
++    }
++  }
++
++  const nodes = parse(text);
++  if (entitiesOnly) {
++    const mentions = new Set();
++    const hashtags = new Set();
++    function collect(nodes) {
++      for (const node of nodes) {
++        if (node.type === 'mention') mentions.add(node.props.acct.slice(1));
++        if (node.type === 'hashtag') hashtags.add(node.props.hashtag);
++        if (node.children) collect(node.children);
++      }
++    }
++    collect(nodes);
++    return { mentions: [...mentions], hashtags: [...hashtags] };
++  }
++
++  return nodes.map(render).join('');
++}
++
++const input = JSON.parse(readFileSync(0, 'utf8'));
++if (Array.isArray(input.batch)) {
++  const results = input.batch.map((item) => {
++    try {
++      return renderInput(item);
++    } catch {
++      return null;
++    }
++  });
++  process.stdout.write(JSON.stringify(results));
++} else {
++  process.stdout.write(JSON.stringify(renderInput(input)));
++}
+diff --git a/package.json b/package.json
+index 256be24..24767fc 100644
+--- a/package.json
++++ b/package.json
+@@ -89,6 +89,8 @@
+     "intl-messageformat": "11.2.15",
+     "js-yaml": "5.5.0",
+     "lodash": "4.18.1",
++    "mfm-js": "0.28.0",
++    "mfm-renderer": "0.4.0",
+     "path-complete-extname": "1.0.0",
+     "postcss-preset-env": "11.6.3",
+     "prop-types": "15.8.1",
+diff --git a/spec/lib/activitypub/activity/create_spec.rb b/spec/lib/activitypub/activity/create_spec.rb
+index f17318f..eedc0d4 100644
+--- a/spec/lib/activitypub/activity/create_spec.rb
++++ b/spec/lib/activitypub/activity/create_spec.rb
+@@ -265,6 +265,17 @@ RSpec.describe ActivityPub::Activity::Create do
+         end
+       end
+ 
++      context 'with an explicit MFM source' do
++        let(:object_json) do
++          build_object(content: '<i>spin</i>', source: { mediaType: 'text/x.misskeymarkdown', content: '$[spin spin]' })
++        end
++
++        it 'persists the original MFM with its format' do
++          subject.perform
++          expect(sender.statuses.first).to have_attributes(text: '$[spin spin]', content_type: 'text/x.misskeymarkdown')
++        end
++      end
++
+       context 'with an unknown object type' do
+         let(:object_json) do
+           build_object(
+diff --git a/spec/lib/mfm_formatter_spec.rb b/spec/lib/mfm_formatter_spec.rb
+new file mode 100644
+index 0000000..c10655b
+--- /dev/null
++++ b/spec/lib/mfm_formatter_spec.rb
+@@ -0,0 +1,95 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe MfmFormatter do
++  let(:media_type) { described_class::MEDIA_TYPE }
++
++  it 'renders static federation HTML and preserves shortcode text' do
++    text = "**Hello** $[spin Spin] $[ruby 漢字 かんじ] :blob:\nNext line"
++    html = HtmlAwareFormatter.new(text, false, content_type: media_type).to_s
++    expect(html).to eq("<b>Hello</b> <i>Spin</i> <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> \u200B:blob:\u200B<br />Next line")
++  end
++
++  it 'escapes literal HTML even inside a function' do
++    expect(described_class.new('$[spin <img src="x">]').to_s).to include('&lt;img')
++  end
++
++  it 'extracts recipients and hashtags only from active MFM nodes' do
++    expect(described_class.entities('$[spin @alice #one] `@ignore #ignore` <plain>@ignore #ignore</plain>')).to eq(
++      'mentions' => ['alice'], 'hashtags' => ['one']
++    )
++  end
++
++  it 'preserves local source and excludes code and plain spans from addressing' do
++    author = Fabricate(:user).account
++    recipient = Fabricate(:user).account
++    ignored = Fabricate(:user).account
++    text = " @#{recipient.username} `@#{ignored.username}` #active <plain>#ignored</plain> "
++    status = PostStatusService.new.call(author, text: text, visibility: :direct, content_type: media_type)
++    expect(status.reload.text).to eq(text)
++    expect(status.active_mentions.map(&:account)).to contain_exactly(recipient)
++    expect(status.tags.pluck(:name)).to contain_exactly('active')
++  end
++
++  it 'resolves unqualified remote mentions against the author domain' do
++    author = Fabricate(:account, domain: 'remote.example')
++    ai = Fabricate(:account, username: 'ai', domain: author.domain, url: 'https://remote.example/@ai')
++    html = described_class.new('@ai', preloaded_accounts: [author, ai]).to_s
++    expect(html).to include('href="https://remote.example/@ai"')
++  end
++
++  it 'prefers explicit sources, handles legacy MFM and falls back to HTML' do
++    note = { 'type' => 'Note', 'content' => '<p>HTML</p>', '_misskey_content' => 'legacy' }
++    parser = -> { ActivityPub::Parser::StatusParser.new(note) }
++    expect(parser.call).to have_attributes(processed_text: 'legacy', content_type: media_type)
++    note['source'] = { 'mediaType' => media_type, 'content' => 'source' }
++    expect(parser.call).to have_attributes(processed_text: 'source', content_type: media_type)
++    note['source']['content'] = nil
++    note['_misskey_content'] = nil
++    expect(parser.call).to have_attributes(processed_text: '<p>HTML</p>', content_type: nil)
++  end
++
++  it 'updates a remote note and clears its format when only HTML remains' do
++    author = Fabricate(:account, domain: 'remote.example')
++    status = Fabricate(:status, account: author, text: 'old')
++    note = { 'id' => status.uri, 'type' => 'Note', 'content' => '<p>new</p>', 'source' => { 'content' => '$[spin new]', 'mediaType' => media_type }, 'updated' => 1.minute.ago.iso8601 }
++    service = ActivityPub::ProcessStatusUpdateService.new
++    service.call(status, note, note)
++    expect(status.reload).to have_attributes(text: '$[spin new]', content_type: media_type)
++    note.delete('source')
++    note['updated'] = Time.current.iso8601
++    service.call(status, note, note)
++    expect(status.reload).to have_attributes(text: '<p>new</p>', content_type: nil)
++    expect(status.edits.pluck(:text, :content_type)).to include(['$[spin new]', media_type])
++  end
++
++  it 'uses the plain-text fallback for a failed batch item and caches only successful items', :aggregate_failures do
++    failed = described_class.new('Batch fallback text')
++    successful = described_class.new('**Batch success text**')
++    allow(described_class).to receive(:run).and_return([nil, '<b>Batch success text</b>'])
++
++    rendered = described_class.render_batch([failed, successful])
++
++    keys = [failed, successful].map { |formatter| described_class.cache_key(formatter.render_input) }
++    expect(rendered.values_at(*keys)).to eq([nil, '<b>Batch success text</b>'])
++    expect(Rails.cache.read_multi(*keys)).to eq(keys.last => '<b>Batch success text</b>')
++    expect(described_class.new(failed.text, mfm_rendered: rendered).to_s).to eq('<p>Batch fallback text</p>')
++    expect(described_class).to have_received(:run).once
++  end
++
++  it 'returns successful results from the Node runner when another item cannot be rendered' do
++    input = { batch: [{ text: '**First result**' }, nil, { text: '**Last result**' }] }
++
++    expect(described_class.run(input.to_json)).to eq(['<b>First result</b>', nil, '<b>Last result</b>'])
++  end
++
++  it 'provides original MFM to web clients and sends the source and static HTML to peers' do
++    status = Fabricate(:status, text: '$[spin Spin]', content_type: media_type)
++    expect(serialized_record_json(status, REST::StatusSerializer, options: { scope: nil, scope_name: :current_user })).to include('raw_content' => status.text, 'raw_content_type' => media_type, 'content' => '<i>Spin</i>')
++    expect(serialized_record_json(status, ActivityPub::NoteSerializer, adapter: ActivityPub::Adapter)).to include(
++      'content' => '<i>Spin</i>',
++      'source' => { 'mediaType' => media_type, 'content' => status.text }
++    )
++  end
++end
+diff --git a/spec/requests/api/v1/mfm_statuses_spec.rb b/spec/requests/api/v1/mfm_statuses_spec.rb
+new file mode 100644
+index 0000000..0ae8e18
+--- /dev/null
++++ b/spec/requests/api/v1/mfm_statuses_spec.rb
+@@ -0,0 +1,77 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'MFM statuses' do
++  let(:user) { Fabricate(:user) }
++  let(:token) { Fabricate(:accessible_access_token, resource_owner_id: user.id, scopes: 'write:statuses read:statuses') }
++  let(:headers) { { 'Authorization' => "Bearer #{token.token}" } }
++  let(:media_type) { MfmFormatter::MEDIA_TYPE }
++
++  it 'extracts write metadata once and uses it for both mentions and hashtags', :aggregate_failures do
++    recipient = Fabricate(:user).account
++    text = "@#{recipient.username} #mfmwrite"
++    allow(MfmFormatter).to receive(:run).and_call_original
++
++    post '/api/v1/statuses', headers: headers, params: { status: text, content_type: media_type, visibility: 'direct' }
++
++    expect(response).to have_http_status(200)
++    status = user.account.statuses.find(response.parsed_body[:id])
++    expect(status.active_mentions.map(&:account)).to contain_exactly(recipient)
++    expect(status.tags.pluck(:name)).to contain_exactly('mfmwrite')
++    expect(MfmFormatter).to have_received(:run).with(a_string_including('"entitiesOnly":true')).once
++  end
++
++  it 'preserves blank legacy Misskey content when the HTML body has text', :aggregate_failures do
++    parser = ActivityPub::Parser::StatusParser.new({
++      'type' => 'Note', 'content' => '<p>Visible body</p>', '_misskey_content' => " \n"
++    })
++
++    expect(parser.content_type).to eq media_type
++    expect(parser.processed_text).to eq " \n"
++  end
++
++  it 'returns 503 without creating a status when parsing fails', :aggregate_failures do
++    allow(MfmFormatter).to receive(:run).and_raise(Timeout::Error)
++
++    expect do
++      post '/api/v1/statuses', headers: headers, params: { status: '**Create unavailable**', content_type: media_type }
++    end.not_to change(Status, :count)
++    expect(response).to have_http_status(:service_unavailable)
++  end
++
++  it 'returns 503 and rolls back changes and edit history when parsing fails', :aggregate_failures do
++    status = Fabricate(:status, account: user.account, text: 'Before parsing failure', content_type: media_type)
++    allow(MfmFormatter).to receive(:run).and_raise(IOError)
++
++    expect do
++      put "/api/v1/statuses/#{status.id}", headers: headers, params: { status: '**Edit unavailable**' }
++    end.not_to change(StatusEdit, :count)
++    expect(response).to have_http_status(:service_unavailable)
++    expect(status.reload.text).to eq('Before parsing failure')
++  end
++
++  it 'batches only cache misses and reuses the populated cache on a later timeline request', :aggregate_failures do
++    warm = Fabricate(:status, text: '**Warm entry**', content_type: media_type)
++    first = Fabricate(:status, text: '**First cold entry**', content_type: media_type)
++    second = Fabricate(:status, text: '**Second cold entry**', content_type: media_type)
++    MfmFormatter.new(warm.text, preloaded_accounts: [warm.account]).to_s
++    allow(MfmFormatter).to receive(:run).and_call_original
++
++    2.times do
++      get '/api/v1/timelines/public', headers: headers
++
++      expect(response).to have_http_status(200)
++      statuses = response.parsed_body.index_by { |status| status[:id] }
++      expect(statuses.fetch(warm.id.to_s)[:content]).to eq('<b>Warm entry</b>')
++      expect(statuses.fetch(first.id.to_s)[:content]).to eq('<b>First cold entry</b>')
++      expect(statuses.fetch(second.id.to_s)[:content]).to eq('<b>Second cold entry</b>')
++    end
++
++    cold_entries = satisfy do |input|
++      JSON.parse(input).fetch('batch').pluck('text').sort == [first.text, second.text].sort
++    end
++    expect(MfmFormatter).to have_received(:run).with(cold_entries).once
++    expect(MfmFormatter).to have_received(:run).once
++  end
++end
+diff --git a/spec/services/fetch_link_card_service_spec.rb b/spec/services/fetch_link_card_service_spec.rb
+index 916e1d9..d8440c0 100644
+--- a/spec/services/fetch_link_card_service_spec.rb
++++ b/spec/services/fetch_link_card_service_spec.rb
+@@ -324,6 +324,22 @@ RSpec.describe FetchLinkCardService do
+     end
+   end
+ 
++  context 'with a remote MFM status' do
++    let(:status) do
++      Fabricate(
++        :status,
++        account: Fabricate(:account, domain: 'remote.example'),
++        content_type: MfmFormatter::MEDIA_TYPE,
++        text: '`http://example.com/other` #example [Example](http://example.com/html)'
++      )
++    end
++
++    it 'creates a preview card for the rendered link and skips the code URL', :aggregate_failures do
++      expect(status.preview_card&.url).to eq('http://example.com/html')
++      expect(a_request(:get, 'http://example.com/other')).not_to have_been_made
++    end
++  end
++
+   # Both rendering (TextFormatter) and preview fetching (this service, on
+   # local statuses) go through Extractor.extract_urls_with_indices. The
+   # invariant we want is: a substring in a post either becomes a clickable
+diff --git a/yarn.lock b/yarn.lock
+index 8922115..735ee83 100644
+--- a/yarn.lock
++++ b/yarn.lock
+@@ -3100,6 +3100,8 @@ __metadata:
+     js-yaml: "npm:5.5.0"
+     lint-staged: "npm:17.5.1"
+     lodash: "npm:4.18.1"
++    mfm-js: "npm:0.28.0"
++    mfm-renderer: "npm:0.4.0"
+     msw: "npm:3.0.8"
+     msw-storybook-addon: "npm:3.0.3"
+     oxfmt: "npm:0.70.0"
+@@ -3195,6 +3197,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@misskey-dev/emoji-data@npm:17.0.3":
++  version: 17.0.3
++  resolution: "@misskey-dev/emoji-data@npm:17.0.3"
++  checksum: 10c0/d7e43abba64103099917d444afac7b6bdd9fdf3514935bed447a584d401ace074882065300f6aee2e12210dab7f15b735f88d4f9a249dc73ccf05e6259b50533
++  languageName: node
++  linkType: hard
++
+ "@msw/url@npm:^0.1.3":
+   version: 0.1.3
+   resolution: "@msw/url@npm:0.1.3"
+@@ -4323,6 +4332,81 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@shikijs/core@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/core@npm:3.23.0"
++  dependencies:
++    "@shikijs/types": "npm:3.23.0"
++    "@shikijs/vscode-textmate": "npm:^10.0.2"
++    "@types/hast": "npm:^3.0.4"
++    hast-util-to-html: "npm:^9.0.5"
++  checksum: 10c0/c595f1f2ec09cab102d2b3e03a3c64bfaace5fe52760cfbcced961d3e16571aa646c7e6f85b3d2d0242efd2c832ce4d150b5f1b7332982c17cfbe72f32bd0850
++  languageName: node
++  linkType: hard
++
++"@shikijs/engine-javascript@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/engine-javascript@npm:3.23.0"
++  dependencies:
++    "@shikijs/types": "npm:3.23.0"
++    "@shikijs/vscode-textmate": "npm:^10.0.2"
++    oniguruma-to-es: "npm:^4.3.4"
++  checksum: 10c0/884ebb7f66312c9f43e71fb33a3ac0e52f925fc6932de9f68f1bf171019c011c988a4bc0217212589985b1e1bc49452ed67eacbf3d74200b4a3725f11fd8ad98
++  languageName: node
++  linkType: hard
++
++"@shikijs/engine-oniguruma@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/engine-oniguruma@npm:3.23.0"
++  dependencies:
++    "@shikijs/types": "npm:3.23.0"
++    "@shikijs/vscode-textmate": "npm:^10.0.2"
++  checksum: 10c0/40dbda7aef55d5946c45b8cfe56f484eadb611f9f7c9eb77ff21f0dfce2bcc775686a61eda9e06401ddd71195945a522293f51d6522fce49244b1a6b9c0f61f7
++  languageName: node
++  linkType: hard
++
++"@shikijs/langs@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/langs@npm:3.23.0"
++  dependencies:
++    "@shikijs/types": "npm:3.23.0"
++  checksum: 10c0/513b90cfee0fa167d2063b7fbc2318b303a604f2e1fa156aa8b4659b49792401531a74acf68de622ecfff15738e1947a46cfe92a32fcd6a4ee5e70bcf1d06c66
++  languageName: node
++  linkType: hard
++
++"@shikijs/themes@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/themes@npm:3.23.0"
++  dependencies:
++    "@shikijs/types": "npm:3.23.0"
++  checksum: 10c0/5c99036d4a765765018f9106a354ebe5ccac204c69f00e3cda265828d493f005412659213f6574fa0e187c7d4437b3327bd6dad2e2146b2c472d2bf493d790dd
++  languageName: node
++  linkType: hard
++
++"@shikijs/types@npm:3.23.0":
++  version: 3.23.0
++  resolution: "@shikijs/types@npm:3.23.0"
++  dependencies:
++    "@shikijs/vscode-textmate": "npm:^10.0.2"
++    "@types/hast": "npm:^3.0.4"
++  checksum: 10c0/bd0d1593f830a6b4e55c77871ec1b95cc44855d6e0e26282a948a3c58827237826e4110af27eb4d3231361f1e182c4410434a1dc15ec40aea988dc92dc97e9d6
++  languageName: node
++  linkType: hard
++
++"@shikijs/vscode-textmate@npm:^10.0.2":
++  version: 10.1.0
++  resolution: "@shikijs/vscode-textmate@npm:10.1.0"
++  checksum: 10c0/a8ae5abac1c675fdeeb6f699637e87fcf227d8d94b93a3ed6d6041b19aaa0b6851b6d5530a35742654de57eb8c2963d03532886f0a136da10c137992a7c2c27c
++  languageName: node
++  linkType: hard
++
++"@simplewebauthn/browser@npm:14.0.0":
++  version: 14.0.0
++  resolution: "@simplewebauthn/browser@npm:14.0.0"
++  checksum: 10c0/5af1ac7761478dd33ac4cafdc4aede160d322c2097c57778e9fe568a52283aa81cff89b2515d2d91b75909ad68a69cc21e17f6dae5d74fbb0b2f4aa669d0c6f5
++  languageName: node
++  linkType: hard
++
+ "@sindresorhus/base62@npm:^1.0.0":
+   version: 1.0.0
+   resolution: "@sindresorhus/base62@npm:1.0.0"
+@@ -4879,6 +4963,15 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@types/hast@npm:^3.0.0, @types/hast@npm:^3.0.4":
++  version: 3.0.5
++  resolution: "@types/hast@npm:3.0.5"
++  dependencies:
++    "@types/unist": "npm:*"
++  checksum: 10c0/f3af8594a6903a507ed191eda944af18099198d6708c29102ae17118c3e20779f6929e91ed37e033541fd28d58055d8a5910a4366dbdf976cf81b13a464741fb
++  languageName: node
++  linkType: hard
++
+ "@types/history@npm:^4.7.11":
+   version: 4.7.11
+   resolution: "@types/history@npm:4.7.11"
+@@ -4948,6 +5041,15 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@types/mdast@npm:^4.0.0":
++  version: 4.0.4
++  resolution: "@types/mdast@npm:4.0.4"
++  dependencies:
++    "@types/unist": "npm:*"
++  checksum: 10c0/84f403dbe582ee508fd9c7643ac781ad8597fcbfc9ccb8d4715a2c92e4545e5772cbd0dbdf18eda65789386d81b009967fdef01b24faf6640f817287f54d9c82
++  languageName: node
++  linkType: hard
++
+ "@types/mdx@npm:^2.0.0":
+   version: 2.0.14
+   resolution: "@types/mdx@npm:2.0.14"
+@@ -5149,6 +5251,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@types/unist@npm:*, @types/unist@npm:^3.0.0":
++  version: 3.0.3
++  resolution: "@types/unist@npm:3.0.3"
++  checksum: 10c0/2b1e4adcab78388e088fcc3c0ae8700f76619dbcb4741d7d201f87e2cb346bfc29a89003cfea2d76c996e1061452e14fcd737e8b25aacf949c1f2d6b2bc3dd60
++  languageName: node
++  linkType: hard
++
+ "@types/use-sync-external-store@npm:^0.0.6":
+   version: 0.0.6
+   resolution: "@types/use-sync-external-store@npm:0.0.6"
+@@ -5525,6 +5634,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"@ungap/structured-clone@npm:^1.0.0":
++  version: 1.4.0
++  resolution: "@ungap/structured-clone@npm:1.4.0"
++  checksum: 10c0/be74a389850d02901c836c07f10c1070d7604dab4070ba3c4b77c91665b90b4175d9f186189a02a399cf054fc051d3251418238564a4491d0164969e05c802a2
++  languageName: node
++  linkType: hard
++
+ "@unhead/bundler@npm:3.5.5":
+   version: 3.5.5
+   resolution: "@unhead/bundler@npm:3.5.5"
+@@ -6635,6 +6751,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"ccount@npm:^2.0.0":
++  version: 2.0.1
++  resolution: "ccount@npm:2.0.1"
++  checksum: 10c0/3939b1664390174484322bc3f45b798462e6c07ee6384cb3d645e0aa2f318502d174845198c1561930e1d431087f74cf1fe291ae9a4722821a9f4ba67e574350
++  languageName: node
++  linkType: hard
++
+ "chai@npm:^5.2.0":
+   version: 5.3.3
+   resolution: "chai@npm:5.3.3"
+@@ -6672,6 +6795,20 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"character-entities-html4@npm:^2.0.0":
++  version: 2.1.0
++  resolution: "character-entities-html4@npm:2.1.0"
++  checksum: 10c0/fe61b553f083400c20c0b0fd65095df30a0b445d960f3bbf271536ae6c3ba676f39cb7af0b4bf2755812f08ab9b88f2feed68f9aebb73bb153f7a115fe5c6e40
++  languageName: node
++  linkType: hard
++
++"character-entities-legacy@npm:^3.0.0":
++  version: 3.0.0
++  resolution: "character-entities-legacy@npm:3.0.0"
++  checksum: 10c0/ec4b430af873661aa754a896a2b55af089b4e938d3d010fad5219299a6b6d32ab175142699ee250640678cd64bdecd6db3c9af0b8759ab7b155d970d84c4c7d1
++  languageName: node
++  linkType: hard
++
+ "character-entities@npm:^2.0.0":
+   version: 2.0.2
+   resolution: "character-entities@npm:2.0.2"
+@@ -6823,6 +6960,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"comma-separated-tokens@npm:^2.0.0":
++  version: 2.0.3
++  resolution: "comma-separated-tokens@npm:2.0.3"
++  checksum: 10c0/91f90f1aae320f1755d6957ef0b864fe4f54737f3313bd95e0802686ee2ca38bff1dd381964d00ae5db42912dd1f4ae5c2709644e82706ffc6f6842a813cdd67
++  languageName: node
++  linkType: hard
++
+ "commander@npm:^2.20.0":
+   version: 2.20.3
+   resolution: "commander@npm:2.20.3"
+@@ -7218,7 +7362,7 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
+-"dequal@npm:^2.0.3":
++"dequal@npm:^2.0.0, dequal@npm:^2.0.3":
+   version: 2.0.3
+   resolution: "dequal@npm:2.0.3"
+   checksum: 10c0/f98860cdf58b64991ae10205137c0e97d384c3a4edc7f807603887b7c4b850af1224a33d88012009f150861cbee4fa2d322c4cc04b9313bee312e47f6ecaa888
+@@ -7248,6 +7392,15 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"devlop@npm:^1.0.0":
++  version: 1.1.0
++  resolution: "devlop@npm:1.1.0"
++  dependencies:
++    dequal: "npm:^2.0.0"
++  checksum: 10c0/e0928ab8f94c59417a2b8389c45c55ce0a02d9ac7fd74ef62d01ba48060129e1d594501b77de01f3eeafc7cb00773819b0df74d96251cf20b31c5b3071f45c0e
++  languageName: node
++  linkType: hard
++
+ "doctrine@npm:^2.1.0":
+   version: 2.1.0
+   resolution: "doctrine@npm:2.1.0"
+@@ -8129,6 +8282,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"eventemitter3@npm:5.0.4":
++  version: 5.0.4
++  resolution: "eventemitter3@npm:5.0.4"
++  checksum: 10c0/575b8cac8d709e1473da46f8f15ef311b57ff7609445a7c71af5cd42598583eee6f098fa7a593e30f27e94b8865642baa0689e8fa97c016f742abdb3b1bf6d9a
++  languageName: node
++  linkType: hard
++
+ "expect-type@npm:^1.4.0":
+   version: 1.4.0
+   resolution: "expect-type@npm:1.4.0"
+@@ -8666,6 +8826,34 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"hast-util-to-html@npm:^9.0.5":
++  version: 9.0.7
++  resolution: "hast-util-to-html@npm:9.0.7"
++  dependencies:
++    "@types/hast": "npm:^3.0.0"
++    "@types/unist": "npm:^3.0.0"
++    ccount: "npm:^2.0.0"
++    comma-separated-tokens: "npm:^2.0.0"
++    hast-util-whitespace: "npm:^3.0.0"
++    html-void-elements: "npm:^3.0.0"
++    mdast-util-to-hast: "npm:^13.0.0"
++    property-information: "npm:^7.0.0"
++    space-separated-tokens: "npm:^2.0.0"
++    stringify-entities: "npm:^4.0.0"
++    zwitch: "npm:^2.0.4"
++  checksum: 10c0/98ce3c5eb672c2a4a42ed2569bb6d9b0dd0fa07220e4f1dc3063c6613b25324d916f4a4cbfd86528fccba6d73918393156fa13b97fc7048887ceb5ceac7303d9
++  languageName: node
++  linkType: hard
++
++"hast-util-whitespace@npm:^3.0.0":
++  version: 3.0.0
++  resolution: "hast-util-whitespace@npm:3.0.0"
++  dependencies:
++    "@types/hast": "npm:^3.0.0"
++  checksum: 10c0/b898bc9fe27884b272580d15260b6bbdabe239973a147e97fa98c45fa0ffec967a481aaa42291ec34fb56530dc2d484d473d7e2bae79f39c83f3762307edfea8
++  languageName: node
++  linkType: hard
++
+ "headers-polyfill@npm:^5.0.1":
+   version: 5.0.1
+   resolution: "headers-polyfill@npm:5.0.1"
+@@ -8745,6 +8933,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"html-void-elements@npm:^3.0.0":
++  version: 3.0.0
++  resolution: "html-void-elements@npm:3.0.0"
++  checksum: 10c0/a8b9ec5db23b7c8053876dad73a0336183e6162bf6d2677376d8b38d654fdc59ba74fdd12f8812688f7db6fad451210c91b300e472afc0909224e0a44c8610d2
++  languageName: node
++  linkType: hard
++
+ "http-errors@npm:^2.0.0, http-errors@npm:^2.0.1, http-errors@npm:~2.0.1":
+   version: 2.0.1
+   resolution: "http-errors@npm:2.0.1"
+@@ -9816,6 +10011,23 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"mdast-util-to-hast@npm:^13.0.0":
++  version: 13.2.2
++  resolution: "mdast-util-to-hast@npm:13.2.2"
++  dependencies:
++    "@types/hast": "npm:^3.0.0"
++    "@types/mdast": "npm:^4.0.0"
++    "@ungap/structured-clone": "npm:^1.0.0"
++    devlop: "npm:^1.0.0"
++    micromark-util-sanitize-uri: "npm:^2.0.0"
++    trim-lines: "npm:^3.0.0"
++    unist-util-position: "npm:^5.0.0"
++    unist-util-visit: "npm:^5.0.0"
++    vfile: "npm:^6.0.0"
++  checksum: 10c0/8c5580e5cf06600e8e9c56d13fb1aa9d17bcfd7ce2bf1e0a04be0e3e608bc2928322f6ede7eae739b3832a5df11bf8b6b6df2c304fd61667f351d0acf8c2a7e6
++  languageName: node
++  linkType: hard
++
+ "mdn-data@npm:2.27.1":
+   version: 2.27.1
+   resolution: "mdn-data@npm:2.27.1"
+@@ -9858,6 +10070,76 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"mfm-js@npm:0.28.0, mfm-js@npm:^0.28.0":
++  version: 0.28.0
++  resolution: "mfm-js@npm:0.28.0"
++  dependencies:
++    "@misskey-dev/emoji-data": "npm:17.0.3"
++  checksum: 10c0/a0741b56c363d8330a9341417987ec26ad521ba5398bd75e02debb6fd2d84374cd479002da17634046f5bdd81a9964319f018a5abf27d018618e792f1ca4d846
++  languageName: node
++  linkType: hard
++
++"mfm-renderer@npm:0.4.0":
++  version: 0.4.0
++  resolution: "mfm-renderer@npm:0.4.0"
++  dependencies:
++    mfm-js: "npm:^0.28.0"
++    misskey-js: "npm:^2026.10.1"
++    shiki: "npm:^3.21.0"
++  peerDependencies:
++    react: ^18.0.0 || ^19.0.0
++    vue: ^3.3.11
++  peerDependenciesMeta:
++    react:
++      optional: true
++    vue:
++      optional: true
++  checksum: 10c0/1c8dc95d2e466e45a3b61b37e2ae3b6ada99a2a18c9714e473e8786bd030493c5032466a4f52c486ffda20a004bb0be8897ee85fcead1bd35773138cb62a67f7
++  languageName: node
++  linkType: hard
++
++"micromark-util-character@npm:^2.0.0":
++  version: 2.1.1
++  resolution: "micromark-util-character@npm:2.1.1"
++  dependencies:
++    micromark-util-symbol: "npm:^2.0.0"
++    micromark-util-types: "npm:^2.0.0"
++  checksum: 10c0/d3fe7a5e2c4060fc2a076f9ce699c82a2e87190a3946e1e5eea77f563869b504961f5668d9c9c014724db28ac32fa909070ea8b30c3a39bd0483cc6c04cc76a1
++  languageName: node
++  linkType: hard
++
++"micromark-util-encode@npm:^2.0.0":
++  version: 2.0.1
++  resolution: "micromark-util-encode@npm:2.0.1"
++  checksum: 10c0/b2b29f901093845da8a1bf997ea8b7f5e061ffdba85070dfe14b0197c48fda64ffcf82bfe53c90cf9dc185e69eef8c5d41cae3ba918b96bc279326921b59008a
++  languageName: node
++  linkType: hard
++
++"micromark-util-sanitize-uri@npm:^2.0.0":
++  version: 2.0.1
++  resolution: "micromark-util-sanitize-uri@npm:2.0.1"
++  dependencies:
++    micromark-util-character: "npm:^2.0.0"
++    micromark-util-encode: "npm:^2.0.0"
++    micromark-util-symbol: "npm:^2.0.0"
++  checksum: 10c0/60e92166e1870fd4f1961468c2651013ff760617342918e0e0c3c4e872433aa2e60c1e5a672bfe5d89dc98f742d6b33897585cf86ae002cda23e905a3c02527c
++  languageName: node
++  linkType: hard
++
++"micromark-util-symbol@npm:^2.0.0":
++  version: 2.0.1
++  resolution: "micromark-util-symbol@npm:2.0.1"
++  checksum: 10c0/f2d1b207771e573232436618e78c5e46cd4b5c560dd4a6d63863d58018abbf49cb96ec69f7007471e51434c60de3c9268ef2bf46852f26ff4aacd10f9da16fe9
++  languageName: node
++  linkType: hard
++
++"micromark-util-types@npm:^2.0.0":
++  version: 2.0.3
++  resolution: "micromark-util-types@npm:2.0.3"
++  checksum: 10c0/fc37f4e5d58c06bb6dba16b608abbf8db6949a141bd21802c1110121ef7c093811145de2e22fc277cce8ba5e5a38788e14b5f0d142ef1cd0fcfd918ce6c7940c
++  languageName: node
++  linkType: hard
++
+ "micromatch@npm:^4.0.8":
+   version: 4.0.8
+   resolution: "micromatch@npm:4.0.8"
+@@ -9958,6 +10240,17 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"misskey-js@npm:^2026.10.1":
++  version: 2026.11.1
++  resolution: "misskey-js@npm:2026.11.1"
++  dependencies:
++    "@simplewebauthn/browser": "npm:14.0.0"
++    eventemitter3: "npm:5.0.4"
++    reconnecting-websocket: "npm:4.4.0"
++  checksum: 10c0/c65f85a4f5b809f3ac126e9cebfa7207fd889c4093ec3504ec33d51af5ca151c6899cad292857c715d4f145120cd2ef2e557c228dd736ef68f2a077ec43e6dea
++  languageName: node
++  linkType: hard
++
+ "mrmime@npm:^2.0.0":
+   version: 2.0.1
+   resolution: "mrmime@npm:2.0.1"
+@@ -10270,6 +10563,24 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"oniguruma-parser@npm:^0.12.2":
++  version: 0.12.2
++  resolution: "oniguruma-parser@npm:0.12.2"
++  checksum: 10c0/fe5255d2cd5a6b845d5a0abe1725898ef40cea5522290dba6ccc08cc388891e9e8007af4baa5059942b786ad44b2b677ef25948039c9ba3f057bd35d2c52076a
++  languageName: node
++  linkType: hard
++
++"oniguruma-to-es@npm:^4.3.4":
++  version: 4.3.6
++  resolution: "oniguruma-to-es@npm:4.3.6"
++  dependencies:
++    oniguruma-parser: "npm:^0.12.2"
++    regex: "npm:^6.1.0"
++    regex-recursion: "npm:^6.0.2"
++  checksum: 10c0/044e08b98e706987c2882ccf228de2a671de4aff33e3bd370da137ba599c0d520549625ad26ecc8898502445c991e19f106f584e94382262ba2af02c908ca3cf
++  languageName: node
++  linkType: hard
++
+ "open@npm:^10.2.0":
+   version: 10.2.0
+   resolution: "open@npm:10.2.0"
+@@ -11523,6 +11834,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"property-information@npm:^7.0.0":
++  version: 7.2.0
++  resolution: "property-information@npm:7.2.0"
++  checksum: 10c0/03662c8f9e1544510914c5e594ae72963f67d261027a5fdc06c4134742584fe40dd49b959470d30e757e9fb70b297d8546ab1362a040364144029926ad4e07c4
++  languageName: node
++  linkType: hard
++
+ "proxy-addr@npm:^2.0.8":
+   version: 2.0.8
+   resolution: "proxy-addr@npm:2.0.8"
+@@ -11911,6 +12229,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"reconnecting-websocket@npm:4.4.0":
++  version: 4.4.0
++  resolution: "reconnecting-websocket@npm:4.4.0"
++  checksum: 10c0/0155223200882e123bc884eb5935bdff7ee4d2998eee578c23bba6a6fec63b68c22ccaf9ff4bdcd05284568d89f02e6a664cc40daf108872f820197848b09579
++  languageName: node
++  linkType: hard
++
+ "redent@npm:^3.0.0":
+   version: 3.0.0
+   resolution: "redent@npm:3.0.0"
+@@ -12008,6 +12333,31 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"regex-recursion@npm:^6.0.2":
++  version: 6.0.2
++  resolution: "regex-recursion@npm:6.0.2"
++  dependencies:
++    regex-utilities: "npm:^2.3.0"
++  checksum: 10c0/68e8b6889680e904b75d7f26edaf70a1a4dc1087406bff53face4c2929d918fd77c72223843fe816ac8ed9964f96b4160650e8d5909e26a998c6e9de324dadb1
++  languageName: node
++  linkType: hard
++
++"regex-utilities@npm:^2.3.0":
++  version: 2.3.0
++  resolution: "regex-utilities@npm:2.3.0"
++  checksum: 10c0/78c550a80a0af75223244fff006743922591bd8f61d91fef7c86b9b56cf9bbf8ee5d7adb6d8991b5e304c57c90103fc4818cf1e357b11c6c669b782839bd7893
++  languageName: node
++  linkType: hard
++
++"regex@npm:^6.1.0":
++  version: 6.1.0
++  resolution: "regex@npm:6.1.0"
++  dependencies:
++    regex-utilities: "npm:^2.3.0"
++  checksum: 10c0/6e0ee2a1c17d5a66dc1120dfc51899dedf6677857e83a0df4d5a822ebb8645a54a079772efc1ade382b67aad35e4e22b5bd2d33c05ed28b0e000f8f57eb0aec1
++  languageName: node
++  linkType: hard
++
+ "regexp.prototype.flags@npm:^1.5.4":
+   version: 1.5.4
+   resolution: "regexp.prototype.flags@npm:1.5.4"
+@@ -12516,6 +12866,22 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"shiki@npm:^3.21.0":
++  version: 3.23.0
++  resolution: "shiki@npm:3.23.0"
++  dependencies:
++    "@shikijs/core": "npm:3.23.0"
++    "@shikijs/engine-javascript": "npm:3.23.0"
++    "@shikijs/engine-oniguruma": "npm:3.23.0"
++    "@shikijs/langs": "npm:3.23.0"
++    "@shikijs/themes": "npm:3.23.0"
++    "@shikijs/types": "npm:3.23.0"
++    "@shikijs/vscode-textmate": "npm:^10.0.2"
++    "@types/hast": "npm:^3.0.4"
++  checksum: 10c0/b06a3eddac4bd0a838f9bd79bea70b0a01195570cb11d70fd2ff7ab0a42c33a8c4980ee52174173aae0476cc152b4c1a68c081a82d94ee340cb3ef9d772ae4ba
++  languageName: node
++  linkType: hard
++
+ "side-channel-list@npm:^1.0.1":
+   version: 1.0.1
+   resolution: "side-channel-list@npm:1.0.1"
+@@ -12646,6 +13012,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"space-separated-tokens@npm:^2.0.0":
++  version: 2.0.2
++  resolution: "space-separated-tokens@npm:2.0.2"
++  checksum: 10c0/6173e1d903dca41dcab6a2deed8b4caf61bd13b6d7af8374713500570aa929ff9414ae09a0519f4f8772df993300305a395d4871f35bc4ca72b6db57e1f30af8
++  languageName: node
++  linkType: hard
++
+ "spdx-exceptions@npm:^2.1.0":
+   version: 2.5.0
+   resolution: "spdx-exceptions@npm:2.5.0"
+@@ -12899,6 +13272,16 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"stringify-entities@npm:^4.0.0":
++  version: 4.0.5
++  resolution: "stringify-entities@npm:4.0.5"
++  dependencies:
++    character-entities-html4: "npm:^2.0.0"
++    character-entities-legacy: "npm:^3.0.0"
++  checksum: 10c0/8644c30154e96a2458496cfeba78cfc8c9afe1d79e23aba67972498af236196d5aae7e9b26c2b9152a207f7eaddea235e1081dbbd19f7b77576e261e00951da7
++  languageName: node
++  linkType: hard
++
+ "stringz@npm:2.1.0":
+   version: 2.1.0
+   resolution: "stringz@npm:2.1.0"
+@@ -13326,6 +13709,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"trim-lines@npm:^3.0.0":
++  version: 3.0.1
++  resolution: "trim-lines@npm:3.0.1"
++  checksum: 10c0/3a1611fa9e52aa56a94c69951a9ea15b8aaad760eaa26c56a65330dc8adf99cb282fc07cc9d94968b7d4d88003beba220a7278bbe2063328eb23fb56f9509e94
++  languageName: node
++  linkType: hard
++
+ "ts-api-utils@npm:^2.5.0":
+   version: 2.5.0
+   resolution: "ts-api-utils@npm:2.5.0"
+@@ -13649,6 +14039,54 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"unist-util-is@npm:^6.0.0":
++  version: 6.0.1
++  resolution: "unist-util-is@npm:6.0.1"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++  checksum: 10c0/5a487d390193811d37a68264e204dbc7c15c40b8fc29b5515a535d921d071134f571d7b5cbd59bcd58d5ce1c0ab08f20fc4a1f0df2287a249c979267fc32ce06
++  languageName: node
++  linkType: hard
++
++"unist-util-position@npm:^5.0.0":
++  version: 5.0.0
++  resolution: "unist-util-position@npm:5.0.0"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++  checksum: 10c0/dde3b31e314c98f12b4dc6402f9722b2bf35e96a4f2d463233dd90d7cde2d4928074a7a11eff0a5eb1f4e200f27fc1557e0a64a7e8e4da6558542f251b1b7400
++  languageName: node
++  linkType: hard
++
++"unist-util-stringify-position@npm:^4.0.0":
++  version: 4.0.0
++  resolution: "unist-util-stringify-position@npm:4.0.0"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++  checksum: 10c0/dfe1dbe79ba31f589108cb35e523f14029b6675d741a79dea7e5f3d098785045d556d5650ec6a8338af11e9e78d2a30df12b1ee86529cded1098da3f17ee999e
++  languageName: node
++  linkType: hard
++
++"unist-util-visit-parents@npm:^6.1.0":
++  version: 6.1.0
++  resolution: "unist-util-visit-parents@npm:6.1.0"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++    unist-util-is: "npm:^6.0.0"
++  checksum: 10c0/276587df818147483253a10f1c90733febe2d2c51d46900435563164cf5a8d113dc408bd932fa9b30cdf81c18db2e12546c6d7be1a24f9aa1dfce9ae282e123c
++  languageName: node
++  linkType: hard
++
++"unist-util-visit@npm:^5.0.0":
++  version: 5.2.0
++  resolution: "unist-util-visit@npm:5.2.0"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++    unist-util-is: "npm:^6.0.0"
++    unist-util-visit-parents: "npm:^6.1.0"
++  checksum: 10c0/7ec83a1e0e55ecc45acb16f10e2953fdb0fa0b1e78a9c6df1b30b87c3d9169f1f4bc65457f165f782edb1a8b33eb86b843ef128127d535fba6aca3684282bd81
++  languageName: node
++  linkType: hard
++
+ "unpipe@npm:~1.0.0":
+   version: 1.0.0
+   resolution: "unpipe@npm:1.0.0"
+@@ -13892,6 +14330,26 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"vfile-message@npm:^4.0.0":
++  version: 4.0.4
++  resolution: "vfile-message@npm:4.0.4"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++    unist-util-stringify-position: "npm:^4.0.0"
++  checksum: 10c0/fc2309db7c09ef693d6e47b7bdac5ce9802509f7b8e9c87a709e04d1786d8aaf3ae3aa5ee9c5db8f3cf60de708dc254a39574a5a014defc5829a67d27ebadf8c
++  languageName: node
++  linkType: hard
++
++"vfile@npm:^6.0.0":
++  version: 6.0.3
++  resolution: "vfile@npm:6.0.3"
++  dependencies:
++    "@types/unist": "npm:^3.0.0"
++    vfile-message: "npm:^4.0.0"
++  checksum: 10c0/e5d9eb4810623f23758cfc2205323e33552fb5972e5c2e6587babe08fe4d24859866277404fb9e2a20afb71013860d96ec806cb257536ae463c87d70022ab9ef
++  languageName: node
++  linkType: hard
++
+ "vite-plugin-manifest-sri@npm:0.2.0":
+   version: 0.2.0
+   resolution: "vite-plugin-manifest-sri@npm:0.2.0"
+@@ -14370,3 +14828,10 @@ __metadata:
+   checksum: 10c0/4ce2eb14034317b7254e347ca37b5ad591cf8333147030cf05b9b5d31692d45073f7f2747aa50cf8c6b29012194d2b22978cecc89969cf34a0d18e89d0ee7d7b
+   languageName: node
+   linkType: hard
++
++"zwitch@npm:^2.0.4":
++  version: 2.0.4
++  resolution: "zwitch@npm:2.0.4"
++  checksum: 10c0/3c7830cdd3378667e058ffdb4cf2bb78ac5711214e2725900873accb23f3dfe5f9e7e5a06dcdc5f29605da976fc45c26d9a13ca334d6eea2245a15e77b8fc06e
++  languageName: node
++  linkType: hard
