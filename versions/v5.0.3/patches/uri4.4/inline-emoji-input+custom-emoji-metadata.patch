@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 01:51:11 +0900
+Subject: [PATCH] Use localized metadata in inline emoji inputs
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/editor.test.ts b/app/javascript/mastodon/components/inline_emoji_input/editor.test.ts
+new file mode 100644
+index 0000000..1854859
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/editor.test.ts
+@@ -0,0 +1,111 @@
++import { mountEditor } from './editor';
++import { inlineEditors } from './registry';
++
++const { observe, stop } = vi.hoisted(() => {
++  const stop = vi.fn();
++  return { observe: vi.fn(() => stop), stop };
++});
++
++vi.mock('@/mastodon/features/emoji/outline', () => ({
++  observeEmojiOutline: observe,
++}));
++vi.mock('@/mastodon/initial_state', () => ({
++  initialState: {
++    compose: {
++      inline_emoji_images: {
++        wave: '/wave.png',
++        unlisted: '/unlisted.png',
++        old: '/old.png',
++      },
++      inline_emoji_metadata: {
++        wave: {
++          display_name: '인사',
++          spoken: '손을 흔드는 고양이',
++          brightness: 'dark',
++          width: 240,
++          height: 80,
++        },
++        unlisted: { display_name: '눈', width: 40, height: 80 },
++      },
++    },
++  },
++}));
++
++describe('inline emoji metadata', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++  });
++
++  it('keeps the real source, labels the token once and uses only static images', () => {
++    const source = document.createElement('input');
++    source.value = ':wave: :unlisted: :old: :thumbsup:';
++    document.body.append(source);
++    const editor = mountEditor(source, 'text/plain');
++    try {
++      const root = inlineEditors.get(source)?.dom;
++      const tokens =
++        root?.querySelectorAll<HTMLElement>('.inline-emoji-token') ?? [];
++      expect(Array.from(tokens, (t) => t.dataset.shortcode)).toEqual([
++        ':wave:',
++        ':unlisted:',
++        ':old:',
++        ':thumbsup:',
++      ]);
++      expect(Array.from(tokens, (t) => t.getAttribute('aria-label'))).toEqual([
++        '손을 흔드는 고양이',
++        '눈',
++        ':old:',
++        ':thumbsup:',
++      ]);
++      expect(tokens[0]?.title).toBe('인사 :wave:');
++      expect(tokens[0]?.getAttribute('aria-description')).toBe('');
++      const image = tokens[0]?.querySelector('img');
++      expect(image?.getAttribute('src')).toBe('/wave.png');
++      expect(image?.getAttribute('aria-hidden')).toBe('true');
++      expect(image?.alt).toBe(':wave:');
++      expect(image?.dataset.emojiBrightness).toBe('dark');
++      expect(image?.width).toBe(240);
++      expect(image?.height).toBe(80);
++      expect(tokens[2]?.querySelector('img')?.hasAttribute('width')).toBe(
++        false,
++      );
++      expect(tokens[3]?.textContent).toBe('👍');
++      image?.dispatchEvent(new Event('error'));
++      expect(tokens[0]?.textContent).toBe(':wave:');
++      expect(stop).toHaveBeenCalledTimes(1);
++      expect(source.value).toBe(':wave: :unlisted: :old: :thumbsup:');
++    } finally {
++      editor.destroy();
++      source.remove();
++    }
++  });
++
++  it('reuses live tokens and releases removed images on edit and unmount', () => {
++    const source = document.createElement('textarea');
++    source.value = ':wave:';
++    document.body.append(source);
++    const editor = mountEditor(source, 'text/plain');
++    try {
++      const root = inlineEditors.get(source)?.dom;
++      const original = root?.querySelector('img');
++      expect(observe).toHaveBeenCalledExactlyOnceWith(original);
++      source.value += ' more';
++      editor.sync('text/plain');
++      expect(root?.querySelector('img')).toBe(original);
++      expect(observe).toHaveBeenCalledTimes(1);
++      expect(stop).not.toHaveBeenCalled();
++      root?.querySelector('.inline-emoji-token')?.remove();
++      root?.dispatchEvent(new Event('input'));
++      expect(stop).toHaveBeenCalledTimes(1);
++      expect(source.value).toBe(' more');
++      source.value = ':wave:';
++      editor.sync('text/plain');
++      expect(observe).toHaveBeenCalledTimes(2);
++    } finally {
++      editor.destroy();
++      source.remove();
++    }
++    expect(stop).toHaveBeenCalledTimes(2);
++    expect(inlineEditors.has(source)).toBe(false);
++  });
++});
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/editor.ts b/app/javascript/mastodon/components/inline_emoji_input/editor.ts
+index 4dcd73e..7595601 100644
+--- a/app/javascript/mastodon/components/inline_emoji_input/editor.ts
++++ b/app/javascript/mastodon/components/inline_emoji_input/editor.ts
+@@ -1,3 +1,4 @@
++import { observeEmojiOutline } from '@/mastodon/features/emoji/outline';
+ import { initialState } from '@/mastodon/initial_state';
+ 
+ import { inlineEditors } from './registry';
+@@ -42,6 +43,8 @@ export function mountEditor(
+   const abort = new AbortController();
+   const { signal } = abort;
+   const images = initialState?.compose.inline_emoji_images ?? {};
++  const metadata = initialState?.compose.inline_emoji_metadata;
++  const outlines = new Map<HTMLImageElement, () => void>();
+   let mode = initialMode;
+   let current: Snapshot = {
+     value: source.value,
+@@ -111,6 +114,10 @@ export function mountEditor(
+         .getSelection()
+         ?.setBaseAndExtent(...point(current.anchor), ...point(current.head));
+   }
++  function releaseOutline(image: HTMLImageElement) {
++    outlines.get(image)?.();
++    outlines.delete(image);
++  }
+   function render() {
+     const nodes: Node[] = [];
+     // Reuse untouched DOM so typing beside an emoji keeps its image and caret.
+@@ -130,7 +137,23 @@ export function mountEditor(
+       if (old instanceof HTMLElement && old.dataset.shortcode === token.raw) {
+         nodes.push(old);
+       } else {
+-        const span = tokenElement(token);
++        const span = tokenElement(token, metadata);
++        const image = span.firstElementChild;
++        if (image instanceof HTMLImageElement) {
++          const cleanup = observeEmojiOutline(image);
++          if (cleanup) {
++            outlines.set(image, cleanup);
++            image.addEventListener(
++              'error',
++              () => {
++                releaseOutline(image);
++              },
++              {
++                once: true,
++              },
++            );
++          }
++        }
+         span.contentEditable = 'false';
+         span.dataset.shortcode = token.raw;
+         nodes.push(span);
+@@ -151,6 +174,10 @@ export function mountEditor(
+     ) {
+       root.replaceChildren(...nodes);
+     }
++    // Native editing may remove a token before we reconcile the child nodes.
++    for (const image of outlines.keys()) {
++      if (!root.contains(image)) releaseOutline(image);
++    }
+     restoreSelection();
+   }
+   function publish() {
+@@ -562,6 +589,8 @@ export function mountEditor(
+     destroy() {
+       const restore = focused();
+       observer.disconnect();
++      for (const cleanup of outlines.values()) cleanup();
++      outlines.clear();
+       abort.abort();
+       inlineEditors.delete(source);
+       root.remove();
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/token_element.ts b/app/javascript/mastodon/components/inline_emoji_input/token_element.ts
+index e16f77d..d80fe61 100644
+--- a/app/javascript/mastodon/components/inline_emoji_input/token_element.ts
++++ b/app/javascript/mastodon/components/inline_emoji_input/token_element.ts
+@@ -1,15 +1,33 @@
++import type { InlineEmojiMetadata } from '@/mastodon/initial_state';
++
+ import type { EmojiToken } from './tokens';
+ 
+-export function tokenElement(token: EmojiToken) {
++export function tokenElement(
++  token: EmojiToken,
++  metadata?: Record<string, InlineEmojiMetadata>,
++) {
+   const { raw, image, unicode } = token;
+   const span = document.createElement('span');
+   span.className = 'inline-emoji-token';
+-  span.title = raw;
++  const code = raw.slice(1, -1);
++  const fields =
++    image && metadata && Object.hasOwn(metadata, code)
++      ? metadata[code]
++      : undefined;
++  const name = fields?.display_name;
++  span.title = name ? name + ' ' + raw : raw;
+   span.setAttribute('role', 'img');
+-  span.setAttribute('aria-label', raw);
++  span.setAttribute('aria-label', fields?.spoken ?? name ?? raw);
+   if (image) {
+     const img = document.createElement('img');
++    span.setAttribute('aria-description', '');
+     img.alt = raw;
++    img.setAttribute('aria-hidden', 'true');
++    if (fields?.width && fields.height) {
++      img.width = fields.width;
++      img.height = fields.height;
++    }
++    if (fields?.brightness) img.dataset.emojiBrightness = fields.brightness;
+     img.draggable = false;
+     img.addEventListener(
+       'error',
+diff --git a/app/javascript/mastodon/initial_state.ts b/app/javascript/mastodon/initial_state.ts
+index 53edb2a..adf44d1 100644
+--- a/app/javascript/mastodon/initial_state.ts
++++ b/app/javascript/mastodon/initial_state.ts
+@@ -1,5 +1,13 @@
+ import type { ApiAnnualReportState } from './api/annual_report';
+ import type { ApiAccountJSON } from './api_types/accounts';
++import type { ApiCustomEmojiJSON } from './api_types/custom_emoji';
++
++export type InlineEmojiMetadata = Pick<
++  ApiCustomEmojiJSON,
++  'width' | 'height' | 'brightness' | 'display_name'
++> & {
++  spoken?: string;
++};
+ 
+ export type InitialStateLanguage = [
+   code: string,
+@@ -78,6 +86,7 @@ interface InitialStateCompose {
+   default_language?: string;
+   default_quote_policy?: string;
+   inline_emoji_images?: Record<string, string>;
++  inline_emoji_metadata?: Record<string, InlineEmojiMetadata>;
+   me?: string;
+ }
+ 
+diff --git a/app/serializers/initial_state_serializer.rb b/app/serializers/initial_state_serializer.rb
+index a17faba..eafe79c 100644
+--- a/app/serializers/initial_state_serializer.rb
++++ b/app/serializers/initial_state_serializer.rb
+@@ -63,10 +63,7 @@ class InitialStateSerializer < ActiveModel::Serializer
+       store[:default_quote_policy] = object_account_user.setting_default_quote_policy
+     end
+ 
+-    if object.current_account
+-      store[:inline_emoji_images] = CustomEmoji.local.enabled.to_h { |emoji| [emoji.shortcode, full_asset_url(emoji.image.url(:static))] }
+-    end
+-
++    add_inline_emojis(store) if object.current_account
+     store[:text] = object.text if object.text
+ 
+     store
+@@ -103,6 +100,30 @@ class InitialStateSerializer < ActiveModel::Serializer
+ 
+   private
+ 
++  # Include unlisted, enabled emoji, just as the editor did before metadata.
++  # Keep the original URL map compatible with cached JavaScript clients.
++  def add_inline_emojis(store)
++    images = store[:inline_emoji_images] = {}
++    metadata = store[:inline_emoji_metadata] = {}
++    emojis = CustomEmoji.local.enabled.preload(:translations).select(
++      :id, :shortcode, :domain, :width, :height, :brightness, :display_name, :alt_text,
++      :image_file_name, :image_content_type, :image_file_size, :image_updated_at, :image_storage_schema_version
++    )
++    emojis.each do |emoji|
++      images[emoji.shortcode] = full_asset_url(emoji.image.url(:static))
++      fields = inline_emoji_metadata(emoji)
++      metadata[emoji.shortcode] = fields if fields.any?
++    end
++  end
++
++  def inline_emoji_metadata(emoji)
++    text = emoji.localized_metadata
++    fields = { width: emoji.width, height: emoji.height, display_name: text[:display_name] }.compact
++    fields[:brightness] = emoji.brightness unless emoji.brightness_unspecified?
++    fields[:spoken] = text[:spoken] unless text[:spoken] == (text[:display_name] || ":#{emoji.shortcode}:")
++    fields
++  end
++
+   def wrapstodon
+     current_campaign = AnnualReport.current_campaign
+     return if current_campaign.blank?
+diff --git a/spec/serializers/initial_state_serializer_spec.rb b/spec/serializers/initial_state_serializer_spec.rb
+new file mode 100644
+index 0000000..dee30ea
+--- /dev/null
++++ b/spec/serializers/initial_state_serializer_spec.rb
+@@ -0,0 +1,38 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe InitialStateSerializer do
++  let(:account) { Fabricate(:user).account }
++
++  def compose(current_account)
++    described_class.new(InitialStatePresenter.new(current_account: current_account)).compose
++  end
++
++  it 'keeps static URLs and only includes the current language and rendering fields for enabled local emoji' do
++    emoji = Fabricate(:custom_emoji, shortcode: 'hidden', visible_in_picker: false, brightness: :dark, display_name: 'Default', alt_text: 'Default alternative',
++                                     localizations: { ko: { display_name: '인사' }, en: { alt_text: 'Hello!' } }, keywords: ['Search'], description: 'Private note',
++                                     based_on_uri: 'https://example.org/private', created_by: account, updated_by: account)
++    legacy = Fabricate(:custom_emoji, shortcode: 'legacy')
++    legacy.update_columns(width: nil, height: nil)
++    Fabricate(:custom_emoji, shortcode: 'remote', domain: 'example.org')
++    Fabricate(:custom_emoji, shortcode: 'disabled', disabled: true)
++
++    store = I18n.with_locale(:ko) { compose(account) }
++    expect(store[:inline_emoji_images].keys).to contain_exactly('hidden', 'legacy')
++    expect(store[:inline_emoji_images]['hidden']).to end_with(emoji.image.url(:static))
++    expect(store[:inline_emoji_metadata]).to eq('hidden' => { display_name: '인사', brightness: 'dark', width: 128, height: 125 })
++    expect(I18n.with_locale(:en) { compose(account)[:inline_emoji_metadata]['hidden'] }).to include(display_name: 'Default', spoken: 'Hello!')
++    expect(compose(nil).keys & %i(inline_emoji_images inline_emoji_metadata)).to be_empty
++  end
++
++  it 'loads translations once even for many tokens' do
++    6.times { |i| Fabricate(:custom_emoji, shortcode: "icon_#{i}", localizations: { en: { alt_text: 'Hi!' } }) }
++    queries = []
++    capture = ->(*args) { queries << args.last[:sql] if args.last[:sql].include?('FROM "custom_emoji_translations"') }
++    ActiveSupport::Notifications.subscribed(capture, 'sql.active_record') do
++      expect(compose(account)[:inline_emoji_metadata].size).to eq(6)
++    end
++    expect(queries.size).to eq(1)
++  end
++end

@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 02:09:44 +0900
+Subject: [PATCH] Translate custom emoji administration into Korean
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/config/locales/custom/custom-emoji-metadata.admin/ko.yml b/config/locales/custom/custom-emoji-metadata.admin/ko.yml
+new file mode 100644
+index 0000000..51365c6
+--- /dev/null
++++ b/config/locales/custom/custom-emoji-metadata.admin/ko.yml
+@@ -0,0 +1,112 @@
++---
++ko:
++  admin:
++    custom_emojis:
++      editor:
++        add_item: '%{field} 추가'
++        add_language: 번역 추가
++        attribution: 출처와 이용 조건
++        batch: 선택한 에모지 수정
++        batch_hint: 선택한 항목만 변경합니다. 선택한 항목을 비워 두면 기존 값을 지웁니다. 다른 서버의 에모지는 활성화 여부만 변경할 수 있습니다.
++        change_field: '‘%{field}’ 변경'
++        copy_title: '%{domain}에서 :%{shortcode}: 복제'
++        custom_url: 다른 URL 입력
++        dimensions: 이미지 크기(가로 × 세로)
++        edit: 수정
++        edit_title: ':%{shortcode}: 수정'
++        image_hint: '%{size} 미만의 PNG, GIF 또는 WebP 파일'
++        language: 언어 태그
++        language_hint: 언어를 선택하거나 BCP 47 언어 태그를 입력하십시오. 비워 둔 항목에는 기본 문구를 사용합니다.
++        license_hint: 저작자가 지정한 이용허락과 버전을 그대로 사용하십시오. 목록에서 선택하면 URL만 입력됩니다.
++        license_preset: 자주 쓰는 이용허락
++        list_hint: 항목을 하나씩 입력하십시오. 쉼표도 입력한 내용에 포함됩니다.
++        omit_language: 이 언어 제외
++        preview: 네 가지 배경에서 원본 이미지 미리 보기
++        refresh: 원본에서 갱신
++        remove: 제거
++        remove_language: 번역 삭제
++        replace: 이미지 교체
++        state: 상태
++        translations: 번역
++      feedback:
++        choose_name: 다른 단축 코드 선택
++        copied: 복제 완료
++        deleted: 삭제 완료
++        duplicate: 같은 언어 태그는 한 번만 입력하십시오.
++        expired: 갱신 작업을 찾을 수 없습니다. 일부 변경 사항은 이미 적용되었을 수 있습니다.
++        failed: 실패
++        failure: 요청을 처리하지 못했습니다. 현재 상태를 확인한 뒤 다시 시도하십시오.
++        missing_language: 번역마다 언어 태그를 입력하십시오.
++        none_selected: 에모지를 하나 이상 선택하십시오.
++        no_changes: 변경할 항목을 하나 이상 선택하십시오.
++        refreshed: 갱신 완료
++        reload: 현재 정보 보기
++        resume: 갱신 상태 확인
++        retry_failed: 실패한 항목 다시 시도
++        running: 갱신 중…
++        saving: 저장 중…
++        skipped: 건너뜀
++        updated: 수정 완료
++      fields:
++        alt_text: 대체 텍스트
++        based_on_uri: 직접 복제한 원본의 URI
++        brightness: 이미지 밝기
++        category: 분류
++        copy_permission: 복제 정책
++        copyright_notice: 저작권 표시
++        created_by_id: 등록자 계정 ID
++        creators: 저작자
++        credit_text: 저작자 표시 문구
++        description: 내부 메모(관리자 전용)
++        disabled: 비활성화
++        display_name: 표시 이름
++        keywords: 검색어(모든 언어 공통)
++        license_text: 이용허락 문구
++        license_url: 이용허락 URL
++        related_links: 관련 링크
++        source_url: 출처 URL
++        updated_by_id: 최종 수정자 계정 ID
++        uri: 원격 URI
++        usage_info: 이용 안내
++        visible_in_picker: 에모지 선택기에 표시
++      values:
++        allow: 허용
++        conditional: 조건부 허용
++        dark: 어두움
++        deny: 금지
++        light: 밝음
++        neutral: 밝지도 어둡지도 않음
++        unspecified: 미지정
++      results:
++        acceptance_unknown: 갱신 요청의 접수 여부를 확인할 수 없습니다.
++        copy_denied: 원본 서버에서 이 에모지의 복제를 허용하지 않습니다.
++        fetch_error: 원본 에모지를 가져오지 못했습니다. 잠시 후 다시 시도하십시오.
++        forbidden: 이 에모지를 관리할 권한이 없습니다.
++        interrupted: 결과를 모두 기록하기 전에 갱신이 중단되었습니다. 일부 변경 사항은 이미 적용되었을 수 있습니다.
++        invalid_request: 요청 형식과 에모지 ID 목록을 확인하십시오.
++        invalid_shortcode: 올바른 에모지 단축 코드를 입력하십시오.
++        invalid_source: 원본 서버에서 유효한 에모지를 받지 못했습니다.
++        invalid_target: 이 에모지에는 해당 작업을 수행할 수 없습니다.
++        invalid_upload: 임시로 올린 파일이 없거나, 유효 기간이 지났거나, 이 계정으로는 파일을 사용할 수 없습니다.
++        key_mismatch: 같은 Idempotency-Key로 보낸 이전 요청과 에모지 목록 또는 순서가 다릅니다. 새 키를 사용하십시오.
++        metadata_too_large: 메타데이터가 64 KiB를 초과해 기존 메타데이터를 유지했습니다.
++        missing_source_uri: 이 에모지에는 원본 URI가 없습니다.
++        not_found: 이 서버에 해당 에모지가 더 이상 없습니다.
++        pending: 이 키로 보낸 요청을 접수하고 있습니다. 잠시 후 같은 키로 다시 확인하십시오.
++        shortcode_taken: 이미 사용 중인 단축 코드입니다.
++        source_access_denied: 원본 에모지에 대한 접근이 거부되었습니다.
++        source_id_mismatch: 원본 에모지의 식별자가 다릅니다.
++        source_not_found: 원본 에모지를 찾을 수 없습니다.
++        storage_error: 에모지나 이미지를 저장하지 못했습니다.
++        unauthorized: 로그인하거나 유효한 접근 토큰을 제공하십시오.
++        unavailable: 지금은 갱신 상태를 확인할 수 없습니다. 잠시 후 다시 확인하십시오.
++        unchanged: 변경할 내용이 없습니다.
++        unfetchable_source_uri: HTTP 또는 HTTPS로 요청할 수 없는 원본 URI입니다.
++        validation_error: 에모지 정보에 잘못된 값이 있습니다.
++  doorkeeper:
++    grouped_scopes:
++      title:
++        admin/custom_emojis: 사용자 지정 에모지 관리
++    scopes:
++      admin:read:custom_emojis: 사용자 지정 에모지의 관리 정보 읽기
++      admin:write:custom_emojis: 사용자 지정 에모지 등록, 수정, 삭제, 복제 및 갱신

@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 16 Dec 2026 23:07:44 +0900
+Subject: [PATCH] Add storage for custom emoji metadata and uploads
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/db/migrate/20261216140000_add_custom_emoji_metadata.rb b/db/migrate/20261216140000_add_custom_emoji_metadata.rb
+new file mode 100644
+index 0000000..cf52760
+--- /dev/null
++++ b/db/migrate/20261216140000_add_custom_emoji_metadata.rb
+@@ -0,0 +1,46 @@
++# frozen_string_literal: true
++
++class AddCustomEmojiMetadata < ActiveRecord::Migration[8.1]
++  def change
++    reversible do |dir|
++      dir.up { check_local_shortcodes! }
++    end
++
++    add_column :custom_emojis, :width, :integer
++    add_column :custom_emojis, :height, :integer
++    add_column :custom_emojis, :display_name, :string
++    add_column :custom_emojis, :alt_text, :text
++    add_column :custom_emojis, :keywords, :string, array: true
++    add_column :custom_emojis, :brightness, :integer, null: false, default: 0
++    add_column :custom_emojis, :creators, :string, array: true
++    add_column :custom_emojis, :source_url, :string
++    add_column :custom_emojis, :related_links, :string, array: true
++    add_column :custom_emojis, :license_url, :string
++    add_column :custom_emojis, :license_text, :text
++    add_column :custom_emojis, :copyright_notice, :text
++    add_column :custom_emojis, :credit_text, :text
++    add_column :custom_emojis, :usage_info, :text
++    add_column :custom_emojis, :copy_permission, :integer, null: false, default: 0
++    add_column :custom_emojis, :description, :text
++    add_column :custom_emojis, :created_by_id, :bigint
++    add_column :custom_emojis, :updated_by_id, :bigint
++    add_column :custom_emojis, :based_on_uri, :string
++  end
++
++  private
++
++  def check_local_shortcodes!
++    duplicates = select_rows(<<~SQL.squish)
++      SELECT shortcode, array_agg(id ORDER BY id)
++      FROM custom_emojis
++      WHERE domain IS NULL
++      GROUP BY shortcode
++      HAVING count(*) > 1
++      ORDER BY shortcode
++    SQL
++
++    return if duplicates.empty?
++
++    raise ActiveRecord::MigrationError, "Duplicate local emoji shortcodes and IDs: #{duplicates.inspect}"
++  end
++end
+diff --git a/db/migrate/20261216140100_create_custom_emoji_translations.rb b/db/migrate/20261216140100_create_custom_emoji_translations.rb
+new file mode 100644
+index 0000000..e8955f0
+--- /dev/null
++++ b/db/migrate/20261216140100_create_custom_emoji_translations.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++class CreateCustomEmojiTranslations < ActiveRecord::Migration[8.1]
++  def change
++    create_table :custom_emoji_translations do |t|
++      t.references :custom_emoji, null: false, foreign_key: { on_delete: :cascade }, index: false
++      t.string :language, null: false
++      t.string :display_name
++      t.text :alt_text
++      t.timestamps
++    end
++
++    add_index :custom_emoji_translations, [:custom_emoji_id, :language], unique: true
++  end
++end
+diff --git a/db/migrate/20261216140200_create_custom_emoji_uploads.rb b/db/migrate/20261216140200_create_custom_emoji_uploads.rb
+new file mode 100644
+index 0000000..d56582f
+--- /dev/null
++++ b/db/migrate/20261216140200_create_custom_emoji_uploads.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class CreateCustomEmojiUploads < ActiveRecord::Migration[8.1]
++  def change
++    create_table :custom_emoji_uploads do |t|
++      # Retain the file reference for vacuuming if the owner is deleted.
++      t.references :account, foreign_key: { on_delete: :nullify }
++      t.string :image_file_name, null: false
++      t.string :image_content_type, null: false
++      t.integer :image_file_size, null: false
++      t.datetime :image_updated_at
++      t.integer :image_storage_schema_version
++      t.datetime :created_at, null: false, index: true
++    end
++  end
++end
+diff --git a/db/migrate/20261216140300_index_local_custom_emoji_shortcodes.rb b/db/migrate/20261216140300_index_local_custom_emoji_shortcodes.rb
+new file mode 100644
+index 0000000..c176244
+--- /dev/null
++++ b/db/migrate/20261216140300_index_local_custom_emoji_shortcodes.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++class IndexLocalCustomEmojiShortcodes < ActiveRecord::Migration[8.1]
++  disable_ddl_transaction!
++
++  def change
++    add_index :custom_emojis, :shortcode, where: 'domain IS NULL', unique: true, algorithm: :concurrently
++  end
++end
+diff --git a/db/migrate/20261216140400_index_custom_emoji_creators.rb b/db/migrate/20261216140400_index_custom_emoji_creators.rb
+new file mode 100644
+index 0000000..c66ea4a
+--- /dev/null
++++ b/db/migrate/20261216140400_index_custom_emoji_creators.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++class IndexCustomEmojiCreators < ActiveRecord::Migration[8.1]
++  disable_ddl_transaction!
++
++  def change
++    add_index :custom_emojis, :created_by_id, where: 'created_by_id IS NOT NULL', algorithm: :concurrently
++  end
++end
+diff --git a/db/migrate/20261216140500_index_custom_emoji_editors.rb b/db/migrate/20261216140500_index_custom_emoji_editors.rb
+new file mode 100644
+index 0000000..e4a53ba
+--- /dev/null
++++ b/db/migrate/20261216140500_index_custom_emoji_editors.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++class IndexCustomEmojiEditors < ActiveRecord::Migration[8.1]
++  disable_ddl_transaction!
++
++  def change
++    add_index :custom_emojis, :updated_by_id, where: 'updated_by_id IS NOT NULL', algorithm: :concurrently
++  end
++end
+diff --git a/db/migrate/20261216140600_add_custom_emoji_account_foreign_keys.rb b/db/migrate/20261216140600_add_custom_emoji_account_foreign_keys.rb
+new file mode 100644
+index 0000000..c0ac679
+--- /dev/null
++++ b/db/migrate/20261216140600_add_custom_emoji_account_foreign_keys.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class AddCustomEmojiAccountForeignKeys < ActiveRecord::Migration[8.1]
++  def change
++    add_foreign_key :custom_emojis, :accounts, column: :created_by_id, on_delete: :nullify, validate: false
++    add_foreign_key :custom_emojis, :accounts, column: :updated_by_id, on_delete: :nullify, validate: false
++  end
++end
+diff --git a/db/post_migrate/20261216140700_validate_custom_emoji_account_foreign_keys.rb b/db/post_migrate/20261216140700_validate_custom_emoji_account_foreign_keys.rb
+new file mode 100644
+index 0000000..cae6c45
+--- /dev/null
++++ b/db/post_migrate/20261216140700_validate_custom_emoji_account_foreign_keys.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class ValidateCustomEmojiAccountForeignKeys < ActiveRecord::Migration[8.1]
++  def change
++    validate_foreign_key :custom_emojis, :accounts, column: :created_by_id
++    validate_foreign_key :custom_emojis, :accounts, column: :updated_by_id
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 7232ba7..fb3f5b0 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_16_140700) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+ 
+@@ -466,6 +466,28 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+     t.index ["name"], name: "index_custom_emoji_categories_on_name", unique: true
+   end
+ 
++  create_table "custom_emoji_translations", force: :cascade do |t|
++    t.bigint "custom_emoji_id", null: false
++    t.string "language", null: false
++    t.string "display_name"
++    t.text "alt_text"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["custom_emoji_id", "language"], name: "idx_on_custom_emoji_id_language_c6457ab18d", unique: true
++  end
++
++  create_table "custom_emoji_uploads", force: :cascade do |t|
++    t.bigint "account_id"
++    t.string "image_file_name", null: false
++    t.string "image_content_type", null: false
++    t.integer "image_file_size", null: false
++    t.datetime "image_updated_at"
++    t.integer "image_storage_schema_version"
++    t.datetime "created_at", null: false
++    t.index ["account_id"], name: "index_custom_emoji_uploads_on_account_id"
++    t.index ["created_at"], name: "index_custom_emoji_uploads_on_created_at"
++  end
++
+   create_table "custom_emojis", force: :cascade do |t|
+     t.bigint "category_id"
+     t.datetime "created_at", precision: nil, null: false
+@@ -481,7 +503,29 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+     t.datetime "updated_at", precision: nil, null: false
+     t.string "uri"
+     t.boolean "visible_in_picker", default: true, null: false
++    t.integer "width"
++    t.integer "height"
++    t.string "display_name"
++    t.text "alt_text"
++    t.string "keywords", array: true
++    t.integer "brightness", default: 0, null: false
++    t.string "creators", array: true
++    t.string "source_url"
++    t.string "related_links", array: true
++    t.string "license_url"
++    t.text "license_text"
++    t.text "copyright_notice"
++    t.text "credit_text"
++    t.text "usage_info"
++    t.integer "copy_permission", default: 0, null: false
++    t.text "description"
++    t.bigint "created_by_id"
++    t.bigint "updated_by_id"
++    t.string "based_on_uri"
++    t.index ["created_by_id"], name: "index_custom_emojis_on_created_by_id", where: "(created_by_id IS NOT NULL)"
+     t.index ["shortcode", "domain"], name: "index_custom_emojis_on_shortcode_and_domain", unique: true
++    t.index ["shortcode"], name: "index_custom_emojis_on_shortcode", unique: true, where: "(domain IS NULL)"
++    t.index ["updated_by_id"], name: "index_custom_emojis_on_updated_by_id", where: "(updated_by_id IS NOT NULL)"
+   end
+ 
+   create_table "custom_filter_keywords", force: :cascade do |t|
+@@ -1620,6 +1664,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_23_145826) do
+   add_foreign_key "conversation_mutes", "accounts", name: "fk_225b4212bb", on_delete: :cascade
+   add_foreign_key "conversation_mutes", "conversations", on_delete: :cascade
+   add_foreign_key "custom_emoji_categories", "custom_emojis", column: "featured_emoji_id", on_delete: :nullify
++  add_foreign_key "custom_emoji_translations", "custom_emojis", on_delete: :cascade
++  add_foreign_key "custom_emoji_uploads", "accounts", on_delete: :nullify
++  add_foreign_key "custom_emojis", "accounts", column: "created_by_id", on_delete: :nullify
++  add_foreign_key "custom_emojis", "accounts", column: "updated_by_id", on_delete: :nullify
+   add_foreign_key "custom_filter_keywords", "custom_filters", on_delete: :cascade
+   add_foreign_key "custom_filter_statuses", "custom_filters", on_delete: :cascade
+   add_foreign_key "custom_filter_statuses", "statuses", on_delete: :cascade
+diff --git a/spec/migrations/add_custom_emoji_metadata_spec.rb b/spec/migrations/add_custom_emoji_metadata_spec.rb
+new file mode 100644
+index 0000000..dd2818d
+--- /dev/null
++++ b/spec/migrations/add_custom_emoji_metadata_spec.rb
+@@ -0,0 +1,53 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++require_relative '../../db/migrate/20261216140000_add_custom_emoji_metadata'
++
++RSpec.describe AddCustomEmojiMetadata do
++  let(:connection) { ApplicationRecord.lease_connection }
++  let(:translations) { Class.new(ApplicationRecord) { self.table_name = 'custom_emoji_translations' } }
++
++  it 'reports every duplicate local ID before changing the old table' do
++    connection.execute('CREATE TEMPORARY TABLE custom_emojis (id bigint, shortcode varchar, domain varchar) ON COMMIT DROP')
++    connection.execute("INSERT INTO custom_emojis VALUES (31, 'Cat', NULL), (11, 'Cat', NULL), (32, 'cat', NULL), (33, 'Cat', 'remote.example')")
++
++    expect { described_class.suppress_messages { described_class.new.migrate(:up) } }.to raise_error(ActiveRecord::MigrationError, /Cat.*11,31/)
++    expect(connection.select_values('SELECT id FROM custom_emojis ORDER BY id')).to eq([11, 31, 32, 33])
++  end
++
++  it 'enforces case-sensitive local uniqueness even when writers bypass validation' do
++    Fabricate(:custom_emoji, shortcode: 'Cat')
++    Fabricate(:custom_emoji, shortcode: 'cat')
++    Fabricate(:custom_emoji, shortcode: 'Cat', domain: 'remote.example')
++
++    expect { Fabricate.build(:custom_emoji, shortcode: 'Cat').save!(validate: false) }.to raise_error(ActiveRecord::RecordNotUnique)
++  end
++
++  it 'nullifies only the references to a deleted account' do
++    creator = Fabricate(:account)
++    editor = Fabricate(:account)
++    emoji = Fabricate(:custom_emoji, created_by_id: creator.id, updated_by_id: editor.id)
++
++    creator.delete
++
++    expect(emoji.reload).to have_attributes(created_by_id: nil, updated_by_id: editor.id)
++  end
++
++  it 'cascades bulk deletion to only the affected translations' do
++    first = Fabricate(:custom_emoji)
++    second = Fabricate(:custom_emoji)
++    translations.create!(custom_emoji_id: first.id, language: 'ko', display_name: '첫째')
++    translations.create!(custom_emoji_id: second.id, language: 'ko', display_name: '둘째')
++
++    CustomEmoji.where(id: first.id).delete_all
++
++    expect(translations.pluck(:custom_emoji_id)).to eq([second.id])
++  end
++
++  it 'rejects a second translation for the same language and emoji' do
++    emoji = Fabricate(:custom_emoji)
++    translations.create!(custom_emoji_id: emoji.id, language: 'ko', display_name: '첫째')
++
++    expect { translations.create!(custom_emoji_id: emoji.id, language: 'ko', alt_text: '대체') }.to raise_error(ActiveRecord::RecordNotUnique)
++  end
++end

@@ -1,0 +1,1436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 16 Dec 2026 23:22:20 +0900
+Subject: [PATCH] Add custom emoji metadata, translations and copy controls
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/admin/custom_emojis_controller.rb b/app/controllers/admin/custom_emojis_controller.rb
+index 0b635d8..07de126 100644
+--- a/app/controllers/admin/custom_emojis_controller.rb
++++ b/app/controllers/admin/custom_emojis_controller.rb
+@@ -27,12 +27,13 @@ module Admin
+ 
+       @custom_emoji = CustomEmoji.new(resource_params)
+ 
+-      if @custom_emoji.save
+-        log_action :create, @custom_emoji
+-        redirect_to admin_custom_emojis_path, notice: I18n.t('admin.custom_emojis.created_msg')
+-      else
+-        render :new
+-      end
++      @custom_emoji.save_as!(current_account)
++      redirect_to admin_custom_emojis_path, notice: I18n.t('admin.custom_emojis.created_msg')
++    rescue ActiveRecord::RecordInvalid
++      render :new
++    rescue ActiveRecord::RecordNotUnique
++      @custom_emoji.errors.add(:shortcode, :taken)
++      render :new
+     end
+ 
+     def batch
+@@ -40,6 +41,7 @@ module Admin
+ 
+       @form = Form::CustomEmojiBatch.new(form_custom_emoji_batch_params.merge(current_account: current_account, action: action_from_button))
+       @form.save
++      flash[:alert] = I18n.t('admin.custom_emojis.copy_skipped', shortcodes: @form.skipped.join(', ')) if @form.skipped.present?
+     rescue ActionController::ParameterMissing
+       flash[:alert] = I18n.t('admin.custom_emojis.no_emoji_selected')
+     rescue Mastodon::NotPermittedError
+diff --git a/app/controllers/api/v1/custom_emojis_controller.rb b/app/controllers/api/v1/custom_emojis_controller.rb
+index 76bc2b1..f27fb81 100644
+--- a/app/controllers/api/v1/custom_emojis_controller.rb
++++ b/app/controllers/api/v1/custom_emojis_controller.rb
+@@ -5,6 +5,6 @@ class Api::V1::CustomEmojisController < Api::BaseController
+ 
+   def index
+     cache_even_if_authenticated! unless disallow_unauthenticated_api_access?
+-    render_with_cache(each_serializer: REST::CustomEmojiSerializer) { CustomEmoji.listed.includes(:category) }
++    render_with_cache(key: CustomEmoji::Metadata::LIST_CACHE_KEY, each_serializer: REST::CustomEmojiSerializer) { CustomEmoji.listed.includes(:category, :translations) }
+   end
+ end
+diff --git a/app/javascript/mastodon/api_types/announcements.ts b/app/javascript/mastodon/api_types/announcements.ts
+index 4c99ccf..08931f2 100644
+--- a/app/javascript/mastodon/api_types/announcements.ts
++++ b/app/javascript/mastodon/api_types/announcements.ts
+@@ -26,4 +26,5 @@ export interface ApiAnnouncementReactionJSON {
+   me: boolean;
+   url?: string;
+   static_url?: string;
++  custom_emoji?: ApiCustomEmojiJSON;
+ }
+diff --git a/app/javascript/mastodon/api_types/custom_emoji.ts b/app/javascript/mastodon/api_types/custom_emoji.ts
+index 099ef0b..0e0a08c 100644
+--- a/app/javascript/mastodon/api_types/custom_emoji.ts
++++ b/app/javascript/mastodon/api_types/custom_emoji.ts
+@@ -6,4 +6,21 @@ export interface ApiCustomEmojiJSON {
+   category?: string;
+   featured?: boolean;
+   visible_in_picker: boolean;
++  id?: string;
++  width?: number | null;
++  height?: number | null;
++  display_name?: string;
++  alt_text?: string;
++  keywords?: string[];
++  localizations?: Record<string, { display_name?: string; alt_text?: string }>;
++  brightness?: 'unspecified' | 'neutral' | 'dark' | 'light';
++  creators?: string[];
++  source_url?: string | null;
++  related_links?: string[];
++  license_url?: string | null;
++  license_text?: string;
++  copyright_notice?: string;
++  credit_text?: string;
++  usage_info?: string;
++  copy_permission?: 'unspecified' | 'allow' | 'deny' | 'conditional';
+ }
+diff --git a/app/javascript/mastodon/models/custom_emoji.ts b/app/javascript/mastodon/models/custom_emoji.ts
+index 0588de1..7728fb3 100644
+--- a/app/javascript/mastodon/models/custom_emoji.ts
++++ b/app/javascript/mastodon/models/custom_emoji.ts
+@@ -3,7 +3,10 @@ import { Record as ImmutableRecord, isList } from 'immutable';
+ 
+ import type { ApiCustomEmojiJSON } from 'mastodon/api_types/custom_emoji';
+ 
+-export type CustomEmojiShape = Required<ApiCustomEmojiJSON>; // no changes from server shape
++export type CustomEmojiShape = ApiCustomEmojiJSON & {
++  category: string;
++  featured: boolean;
++};
+ export type CustomEmoji = RecordOf<CustomEmojiShape>;
+ 
+ export const CustomEmojiFactory = ImmutableRecord<CustomEmojiShape>({
+@@ -13,6 +16,23 @@ export const CustomEmojiFactory = ImmutableRecord<CustomEmojiShape>({
+   category: '',
+   featured: false,
+   visible_in_picker: false,
++  id: undefined,
++  width: null,
++  height: null,
++  display_name: '',
++  alt_text: '',
++  keywords: [],
++  localizations: {},
++  brightness: 'unspecified',
++  creators: [],
++  source_url: null,
++  related_links: [],
++  license_url: null,
++  license_text: '',
++  copyright_notice: '',
++  credit_text: '',
++  usage_info: '',
++  copy_permission: 'unspecified',
+ });
+ 
+ export type EmojiMap = Record<string, ApiCustomEmojiJSON>;
+@@ -22,7 +42,7 @@ export function makeEmojiMap(
+ ) {
+   if (isList(emojis)) {
+     return emojis.reduce<EmojiMap>((obj, emoji) => {
+-      obj[`:${emoji.shortcode}:`] = emoji.toJS();
++      obj[`:${emoji.shortcode}:`] = emoji.toObject();
+       return obj;
+     }, {});
+   } else
+diff --git a/app/lib/attachment_batch.rb b/app/lib/attachment_batch.rb
+index fad8911..a5a768a 100644
+--- a/app/lib/attachment_batch.rb
++++ b/app/lib/attachment_batch.rb
+@@ -30,9 +30,14 @@ class AttachmentBatch
+     @attachment_names = klass.attachment_definitions.keys
+   end
+ 
+-  def delete
+-    remove_files
+-    batch.delete_all
++  def delete(strict: false)
++    remove_files(strict: strict)
++    batch.delete_all.tap do
++      if klass == CustomEmoji
++        keys = records.map { |record| EntityCache.instance.to_key(:emoji, record.shortcode, record.domain) }
++        ActiveRecord.after_all_transactions_commit { Rails.cache.delete_multi(keys) }
++      end
++    end
+   end
+ 
+   def clear
+@@ -40,13 +45,7 @@ class AttachmentBatch
+     batch.update_all(nullified_attributes)
+   end
+ 
+-  private
+-
+-  def batch
+-    klass.where(id: records.map(&:id))
+-  end
+-
+-  def remove_files
++  def remove_files(strict: false)
+     keys = []
+ 
+     logger.debug { "Preparing to delete attachments for #{records.size} records" }
+@@ -65,7 +64,11 @@ class AttachmentBatch
+           when :filesystem
+             logger.debug { "Deleting #{attachment.path(style)}" }
+             path = attachment.path(style)
+-            FileUtils.remove_file(path, true)
++            begin
++              FileUtils.remove_file(path, !strict)
++            rescue Errno::ENOENT
++              # Already removed by an earlier attempt.
++            end
+ 
+             begin
+               FileUtils.rmdir(File.dirname(path), parents: true)
+@@ -112,10 +115,11 @@ class AttachmentBatch
+       retries = 0 # Reset for each slice
+       begin
+         with_overridden_timeout(bucket.client, 120) do
+-          bucket.delete_objects(delete: {
++          response = bucket.delete_objects(delete: {
+             objects: keys_slice.map { |key| { key: key } },
+             quiet: true,
+           })
++          raise IOError, "Failed to delete #{response.errors.size} objects" if strict && response.errors.any?
+         end
+       rescue => e
+         retries += 1
+@@ -131,6 +135,12 @@ class AttachmentBatch
+     end
+   end
+ 
++  private
++
++  def batch
++    klass.where(id: records.map(&:id))
++  end
++
+   def bucket
+     @bucket ||= records.first.public_send(@attachment_names.first).s3_bucket
+   end
+diff --git a/app/lib/entity_cache.rb b/app/lib/entity_cache.rb
+index 43e8623..a3b52cc 100644
+--- a/app/lib/entity_cache.rb
++++ b/app/lib/entity_cache.rb
+@@ -20,6 +20,9 @@ class EntityCache
+     cached       = Rails.cache.read_multi(*shortcodes.map { |shortcode| to_key(:emoji, shortcode, domain) })
+     uncached_ids = []
+ 
++    # A previous release can leave records without the new columns for up to a week.
++    cached.keep_if { |_key, emoji| emoji.has_attribute?(:width) && emoji.association(:translations).loaded? }
++
+     shortcodes.each do |shortcode|
+       uncached_ids << shortcode unless cached.key?(to_key(:emoji, shortcode, domain))
+     end
+@@ -27,7 +30,7 @@ class EntityCache
+     if uncached_ids.empty?
+       uncached = {}
+     else
+-      uncached = CustomEmoji.enabled.where(shortcode: shortcodes, domain: domain).index_by(&:shortcode)
++      uncached = CustomEmoji.enabled.includes(:translations).where(shortcode: shortcodes, domain: domain).index_by(&:shortcode)
+       uncached.each_value { |item| Rails.cache.write(to_key(:emoji, item.shortcode, domain), item, expires_in: MAX_EXPIRATION) }
+     end
+ 
+diff --git a/app/models/announcement.rb b/app/models/announcement.rb
+index 819038d..755df1b 100644
+--- a/app/models/announcement.rb
++++ b/app/models/announcement.rb
+@@ -93,7 +93,7 @@ class Announcement < ApplicationRecord
+         values << value_for_reaction_me_column(account)
+       end
+     ).to_a.tap do |records|
+-      ActiveRecord::Associations::Preloader.new(records: records, associations: :custom_emoji).call
++      ActiveRecord::Associations::Preloader.new(records: records, associations: { custom_emoji: :translations }).call
+     end
+   end
+ 
+diff --git a/app/models/custom_emoji.rb b/app/models/custom_emoji.rb
+index fc14375..92cae52 100644
+--- a/app/models/custom_emoji.rb
++++ b/app/models/custom_emoji.rb
+@@ -5,24 +5,46 @@
+ # Table name: custom_emojis
+ #
+ #  id                           :bigint(8)        not null, primary key
++#  alt_text                     :text
++#  based_on_uri                 :string
++#  brightness                   :integer          default("unspecified"), not null
++#  copy_permission              :integer          default("unspecified"), not null
++#  copyright_notice             :text
++#  creators                     :string           is an Array
++#  credit_text                  :text
++#  description                  :text
+ #  disabled                     :boolean          default(FALSE), not null
++#  display_name                 :string
+ #  domain                       :string
++#  height                       :integer
+ #  image_content_type           :string
+ #  image_file_name              :string
+ #  image_file_size              :integer
+ #  image_remote_url             :string
+ #  image_storage_schema_version :integer
+ #  image_updated_at             :datetime
++#  keywords                     :string           is an Array
++#  license_text                 :text
++#  license_url                  :string
++#  related_links                :string           is an Array
+ #  shortcode                    :string           default(""), not null
++#  source_url                   :string
+ #  uri                          :string
++#  usage_info                   :text
+ #  visible_in_picker            :boolean          default(TRUE), not null
++#  width                        :integer
+ #  created_at                   :datetime         not null
+ #  updated_at                   :datetime         not null
+ #  category_id                  :bigint(8)
++#  created_by_id                :bigint(8)
++#  updated_by_id                :bigint(8)
+ #
+ 
+ class CustomEmoji < ApplicationRecord
+   include Attachmentable
++  include CustomEmoji::Management
++  include CustomEmoji::Metadata
++  include CustomEmoji::ImageStorage
+ 
+   LIMIT = 256.kilobytes
+   MINIMUM_SHORTCODE_SIZE = 2
+@@ -73,12 +95,6 @@ class CustomEmoji < ApplicationRecord
+     category&.featured_emoji_id == id
+   end
+ 
+-  def copy!
+-    copy = self.class.find_or_initialize_by(domain: nil, shortcode: shortcode)
+-    copy.image = image
+-    copy.tap(&:save!)
+-  end
+-
+   def to_log_human_identifier
+     shortcode
+   end
+diff --git a/app/models/custom_emoji/image_storage.rb b/app/models/custom_emoji/image_storage.rb
+new file mode 100644
+index 0000000..065831f
+--- /dev/null
++++ b/app/models/custom_emoji/image_storage.rb
+@@ -0,0 +1,86 @@
++# frozen_string_literal: true
++
++module CustomEmoji::ImageStorage
++  extend ActiveSupport::Concern
++
++  # The storage initializer only loads the SDK of the configured backend.
++  TRANSIENT_ERRORS = [
++    Errno::ENOSPC, Errno::EIO, Errno::ETIMEDOUT, Errno::ECONNRESET, Errno::ECONNREFUSED,
++    Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::EPIPE, SocketError,
++    Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, Stoplight::Error::RedLight, Seahorse::Client::NetworkingError,
++    (Fog::Errors::TimeoutError if defined?(Fog::Errors::TimeoutError)),
++    (Excon::Error::Socket if defined?(Excon::Error::Socket)),
++    (Excon::Error::Timeout if defined?(Excon::Error::Timeout))
++  ].compact.freeze
++
++  ERRORS = [
++    *TRANSIENT_ERRORS, Errno::ENOENT, Errno::EACCES, Errno::EROFS, IOError, Paperclip::Error,
++    (Aws::S3::Errors::ServiceError if defined?(Aws::S3::Errors::ServiceError)),
++    (AzureBlob::Error if defined?(AzureBlob::Error)),
++    (Fog::Errors::Error if defined?(Fog::Errors::Error)),
++    (Excon::Error if defined?(Excon::Error))
++  ].compact.freeze
++
++  included do
++    before_save :measure_image, if: :new_image?
++    after_create :protect_image_files, if: :new_image?
++    after_update :protect_image_files, if: :new_image?
++  end
++
++  # Use a private copy even on disk. Paperclip may hard-link the input and
++  # change its permissions when publishing the new image.
++  def self.open_original(image)
++    raise Errno::ENOENT if image.blank?
++
++    Tempfile.create(['emoji', File.extname(image.original_filename)], binmode: true) do |file|
++      if image.options[:storage] == :s3
++        download_s3(image, file)
++      elsif image.copy_to_local_file(:original, file.path) == false
++        raise Errno::ENOENT
++      end
++
++      file.rewind
++      yield file
++    end
++  end
++
++  # Paperclip's S3 copy method turns every service error into an empty file.
++  # Only a missing key allows refresh to proceed without comparing the bytes.
++  def self.download_s3(image, file)
++    image.s3_object(:original).get(response_target: file)
++  rescue Aws::S3::Errors::NoSuchKey
++    raise Errno::ENOENT
++  end
++  private_class_method :download_s3
++
++  private
++
++  def new_image?
++    image.queued_for_write.key?(:original)
++  end
++
++  def measure_image
++    dimensions = FastImage.size(image.queued_for_write.fetch(:original).path)
++    self.width, self.height = dimensions&.all?(&:positive?) ? dimensions : nil
++  end
++
++  def image_storage_attributes
++    attributes.slice('id', 'domain', 'image_file_name', 'image_storage_schema_version')
++  end
++
++  # Paperclip writes in after_save, before the database commits. Capture both
++  # filenames after the row has an ID but before either file can be written.
++  def protect_image_files
++    return unless saved_change_to_image_file_name?
++
++    image.queued_for_delete.clear
++    transaction = self.class.current_transaction
++    added = image_storage_attributes
++    transaction.after_rollback { CustomEmojiImageCleanupWorker.remove(added) }
++
++    return if image_file_name_before_last_save.blank?
++
++    removed = added.merge('image_file_name' => image_file_name_before_last_save, 'image_storage_schema_version' => image_storage_schema_version_before_last_save)
++    transaction.after_commit { CustomEmojiImageCleanupWorker.remove(removed) }
++  end
++end
+diff --git a/app/models/custom_emoji/management.rb b/app/models/custom_emoji/management.rb
+new file mode 100644
+index 0000000..9a04947
+--- /dev/null
++++ b/app/models/custom_emoji/management.rb
+@@ -0,0 +1,65 @@
++# frozen_string_literal: true
++
++module CustomEmoji::Management
++  class CopyError < Mastodon::NotPermittedError
++    attr_reader :reason
++
++    def initialize(reason)
++      @reason = reason
++      super(I18n.t("admin.custom_emojis.#{reason}"))
++    end
++  end
++
++  def copy!(shortcode: self.shortcode, account: nil)
++    with_lock do
++      raise CopyError, :invalid_target if local?
++      raise CopyError, :copy_denied if copy_permission_deny?
++
++      copy = self.class.new(attributes.slice(*CustomEmoji::Metadata::PUBLIC_FIELDS.map(&:to_s)))
++      copy.assign_attributes(shortcode: shortcode, based_on_uri: uri, localizations: localizations)
++      CustomEmoji::ImageStorage.open_original(image) { |file| copy.image = file }
++      account ? copy.save_as!(account) : copy.save!
++      copy
++    end
++  end
++
++  # Callers lock existing records before assigning changes. Save the audit entry
++  # in the same transaction, including when only translations have changed.
++  def save_as!(account)
++    return false unless changed_for_autosave? || invalid_language?
++
++    action = management_action
++    if local?
++      self.created_by = account if new_record?
++      self.updated_by = account
++    end
++
++    transaction do
++      save!
++      account.action_logs.create!(action: action, target: self)
++    end
++    true
++  end
++
++  def destroy_as!(account)
++    with_lock do
++      removed = image_storage_attributes
++      destroy!
++      account.action_logs.create!(action: :destroy, target: self)
++
++      # Some Paperclip adapters silently ignore deletion errors. Check each
++      # object after commit, report failures and retry the exact old keys.
++      image.queued_for_delete.clear
++      self.class.current_transaction.after_commit { CustomEmojiImageCleanupWorker.remove(removed, strict: true) }
++    end
++  end
++
++  private
++
++  def management_action
++    return :create if new_record?
++    return :update unless will_save_change_to_disabled?
++
++    disabled? ? :disable : :enable
++  end
++end
+diff --git a/app/models/custom_emoji/metadata.rb b/app/models/custom_emoji/metadata.rb
+new file mode 100644
+index 0000000..ced6e44
+--- /dev/null
++++ b/app/models/custom_emoji/metadata.rb
+@@ -0,0 +1,101 @@
++# frozen_string_literal: true
++
++module CustomEmoji::Metadata
++  extend ActiveSupport::Concern
++
++  TEXT_LIMITS = { display_name: 100, alt_text: 500, license_text: 1024, copyright_notice: 1000, credit_text: 1000, usage_info: 5000 }.freeze
++  URL_FIELDS = %i(source_url license_url).freeze
++  LIST_LIMITS = { keywords: 128, creators: 200, related_links: 2048 }.freeze
++  PUBLIC_FIELDS = (TEXT_LIMITS.keys + URL_FIELDS + LIST_LIMITS.keys + %i(brightness copy_permission)).freeze
++  LIST_CACHE_KEY = 'api/v1/custom_emojis/index:v2'
++
++  def self.trim_item(item)
++    item.gsub(/\A[[:space:]]+|[[:space:]]+\z/, '')
++  end
++
++  included do
++    attribute :invalid_language, :boolean, default: false
++    belongs_to :created_by, class_name: 'Account', optional: true
++    belongs_to :updated_by, class_name: 'Account', optional: true
++    has_many :translations, class_name: 'CustomEmojiTranslation', inverse_of: :custom_emoji, autosave: true, dependent: :delete_all
++
++    enum :brightness, { unspecified: 0, neutral: 1, dark: 2, light: 3 }, prefix: true, validate: true
++    enum :copy_permission, { unspecified: 0, allow: 1, deny: 2, conditional: 3 }, prefix: true, validate: true
++
++    normalizes(*TEXT_LIMITS.keys, :description, with: ->(value) { value.presence })
++    normalizes(*LIST_LIMITS.keys, with: ->(items) { items.map { |item| CustomEmoji::Metadata.trim_item(item) }.compact_blank.uniq.presence })
++
++    TEXT_LIMITS.each { |field, limit| validates field, length: { maximum: limit } }
++    validates :description, length: { maximum: 2000 }
++    validates :based_on_uri, length: { maximum: 2048 }
++    validates(*URL_FIELDS, url: true, length: { maximum: 2048 }, allow_nil: true)
++    validate :validate_lists
++    validate :validate_translation_languages
++
++    after_commit :invalidate_emoji_list, if: :local?
++  end
++
++  def localizations
++    translations.reject(&:marked_for_destruction?).to_h do |translation|
++      [translation.language, translation.attributes.slice(*CustomEmojiTranslation::FIELDS).compact]
++    end
++  end
++
++  # REST edits merge at individual translation fields. Federation supplies a
++  # complete snapshot and explicitly clears translations absent from it.
++  def localizations=(changes)
++    existing = translations.index_by(&:language)
++    languages = Set.new
++    self.invalid_language = false
++
++    changes.each do |language, fields|
++      tag = CustomEmojiTranslation.normalize_language(language.to_s)
++      unless tag && languages.add?(tag)
++        self.invalid_language = true
++        next
++      end
++
++      next if !existing.key?(tag) && fields.values.all?(&:blank?)
++
++      translation = existing[tag] || translations.build(language: tag)
++      translation.assign_attributes(fields.slice(*CustomEmojiTranslation::FIELDS, :display_name, :alt_text))
++      translation.mark_for_destruction if translation.display_name.blank? && translation.alt_text.blank?
++    end
++  end
++
++  def localized_metadata(locale = I18n.locale)
++    values = localizations
++    tag = CustomEmojiTranslation.normalize_language(locale.to_s.tr('_', '-')) unless values.empty?
++    name = alt = nil
++
++    while tag.present? && (!name || !alt)
++      translation = values[tag]
++      name ||= translation&.fetch('display_name', nil)
++      alt ||= translation&.fetch('alt_text', nil)
++      tag = tag.rpartition('-').first
++    end
++
++    { display_name: name || display_name, alt_text: alt || alt_text, spoken: alt || name || alt_text || display_name || ":#{shortcode}:" }
++  end
++
++  private
++
++  def validate_translation_languages
++    errors.add(:localizations, :invalid) if invalid_language?
++  end
++
++  def validate_lists
++    LIST_LIMITS.each do |field, limit|
++      items = self[field]
++      next if items.nil?
++
++      errors.add(field, :too_long, count: limit) if items.any? { |item| item.length > limit }
++    end
++
++    errors.add(:related_links, :invalid) if related_links&.any? { |url| !URLValidator.compliant?(url) }
++  end
++
++  def invalidate_emoji_list
++    Rails.cache.delete(LIST_CACHE_KEY)
++  end
++end
+diff --git a/app/models/custom_emoji_translation.rb b/app/models/custom_emoji_translation.rb
+new file mode 100644
+index 0000000..c3de9a9
+--- /dev/null
++++ b/app/models/custom_emoji_translation.rb
+@@ -0,0 +1,55 @@
++# frozen_string_literal: true
++
++require 'i18n/locale/tag/rfc4646'
++
++# == Schema Information
++#
++# Table name: custom_emoji_translations
++#
++#  id              :bigint(8)        not null, primary key
++#  alt_text        :text
++#  display_name    :string
++#  language        :string           not null
++#  created_at      :datetime         not null
++#  updated_at      :datetime         not null
++#  custom_emoji_id :bigint(8)        not null
++#
++class CustomEmojiTranslation < ApplicationRecord
++  # These tags predate the regular language-tag grammar (RFC 5646, section 2.1).
++  IRREGULAR = %w(en-GB-oed i-ami i-bnn i-default i-enochian i-hak i-klingon i-lux i-mingo i-navajo i-pwn i-tao i-tay i-tsu sgn-BE-FR sgn-BE-NL sgn-CH-DE).index_by(&:downcase).freeze
++  FIELDS = %w(display_name alt_text).freeze
++
++  # An 8 KiB PostgreSQL B-tree page admits 2,704 bytes per index entry.
++  # Allow 20 bytes for the index header, bigint ID and string header.
++  MAX_LANGUAGE_BYTES = 2684
++
++  belongs_to :custom_emoji, touch: true
++
++  normalizes :language, with: ->(value) { CustomEmojiTranslation.normalize_language(value) }
++  normalizes :display_name, :alt_text, with: ->(value) { value.presence }
++
++  validates :language, presence: true
++  validates :display_name, length: { maximum: 100 }
++  validates :alt_text, length: { maximum: 500 }
++  validates :display_name, presence: true, unless: :alt_text?
++
++  def self.normalize_language(language)
++    return unless language.is_a?(String) && language.bytesize <= MAX_LANGUAGE_BYTES && /\A[A-Za-z0-9-]+\z/.match?(language)
++
++    lower = language.downcase
++    return IRREGULAR[lower] if IRREGULAR.key?(lower)
++
++    tag = I18n::Locale::Tag::Rfc4646.tag(lower)
++    return unless tag
++
++    # Rebuilding from tag.to_s would lose all but the last variant and extension.
++    head = [tag.language, tag.script, tag.region].compact.join('-')
++    tail = lower.delete_prefix(head.downcase)
++    parts = tail.split('-').compact_blank.take_while { |part| part != 'x' }
++    variants = parts.take_while { |part| part.size > 1 }
++    singletons = parts.select { |part| part.size == 1 }
++    return unless variants.uniq == variants && singletons.uniq == singletons
++
++    head + tail
++  end
++end
+diff --git a/app/models/form/custom_emoji_batch.rb b/app/models/form/custom_emoji_batch.rb
+index b8cfb36..d2a0cad 100644
+--- a/app/models/form/custom_emoji_batch.rb
++++ b/app/models/form/custom_emoji_batch.rb
+@@ -6,6 +6,8 @@ class Form::CustomEmojiBatch < Form::BaseBatch
+                 :visible_in_picker,
+                 :custom_emoji_ids
+ 
++  attr_reader :skipped
++
+   def save
+     case action
+     when 'update'
+@@ -40,64 +42,54 @@ class Form::CustomEmojiBatch < Form::BaseBatch
+                  CustomEmojiCategory.find_or_create_by!(name: category_name)
+                end
+ 
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.update(category_id: category&.id)
+-      log_action :update, custom_emoji
+-    end
++    change!(category_id: category&.id)
+   end
+ 
+   def list!
+     verify_authorization(:update?)
+-
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.update(visible_in_picker: true)
+-      log_action :update, custom_emoji
+-    end
++    change!(visible_in_picker: true)
+   end
+ 
+   def unlist!
+     verify_authorization(:update?)
+-
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.update(visible_in_picker: false)
+-      log_action :update, custom_emoji
+-    end
++    change!(visible_in_picker: false)
+   end
+ 
+   def enable!
+     verify_authorization(:enable?)
+-
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.update(disabled: false)
+-      log_action :enable, custom_emoji
+-    end
++    change!(disabled: false)
+   end
+ 
+   def disable!
+     verify_authorization(:disable?)
++    change!(disabled: true)
++  end
+ 
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.update(disabled: true)
+-      log_action :disable, custom_emoji
++  def change!(attributes)
++    custom_emojis.each do |emoji|
++      next if !emoji.local? && attributes.keys != [:disabled]
++
++      emoji.with_lock do
++        emoji.assign_attributes(attributes)
++        emoji.save_as!(current_account)
++      end
+     end
+   end
+ 
+   def copy!
+     verify_authorization(:copy?)
++    @skipped = []
+ 
+-    custom_emojis.each do |custom_emoji|
+-      copied_custom_emoji = custom_emoji.copy!
+-      log_action :create, copied_custom_emoji
++    custom_emojis.each do |emoji|
++      emoji.copy!(account: current_account)
++    rescue CustomEmoji::Management::CopyError, ActiveRecord::RecordInvalid, ActiveRecord::RecordNotUnique, *CustomEmoji::ImageStorage::ERRORS
++      @skipped << emoji.shortcode
+     end
+   end
+ 
+   def delete!
+     verify_authorization(:destroy?)
+-
+-    custom_emojis.each do |custom_emoji|
+-      custom_emoji.destroy
+-      log_action :destroy, custom_emoji
+-    end
++    custom_emojis.each { |emoji| emoji.destroy_as!(current_account) }
+   end
+ 
+   def verify_authorization(permission)
+diff --git a/app/serializers/rest/custom_emoji_serializer.rb b/app/serializers/rest/custom_emoji_serializer.rb
+index a173aea..e5d9ebb 100644
+--- a/app/serializers/rest/custom_emoji_serializer.rb
++++ b/app/serializers/rest/custom_emoji_serializer.rb
+@@ -7,9 +7,25 @@ class REST::CustomEmojiSerializer < ActiveModel::Serializer
+ 
+   attributes :shortcode, :url, :static_url, :visible_in_picker
+ 
++  attributes :id, :width, :height, :display_name, :alt_text, :keywords, :localizations, :brightness,
++             :creators, :source_url, :related_links, :license_url, :license_text, :copyright_notice,
++             :credit_text, :usage_info, :copy_permission
++
+   attribute :category, if: :category_loaded?
+   attribute :featured, if: :category_loaded?
+ 
++  def id
++    object.id.to_s
++  end
++
++  CustomEmoji::Metadata::TEXT_LIMITS.each_key do |field|
++    define_method(field) { object.public_send(field).to_s }
++  end
++
++  CustomEmoji::Metadata::LIST_LIMITS.each_key do |field|
++    define_method(field) { object.public_send(field) || [] }
++  end
++
+   def url
+     full_asset_url(object.image.url)
+   end
+diff --git a/app/serializers/rest/reaction_serializer.rb b/app/serializers/rest/reaction_serializer.rb
+index 1a5dca0..78946a9 100644
+--- a/app/serializers/rest/reaction_serializer.rb
++++ b/app/serializers/rest/reaction_serializer.rb
+@@ -9,6 +9,8 @@ class REST::ReactionSerializer < ActiveModel::Serializer
+   attribute :url, if: :custom_emoji?
+   attribute :static_url, if: :custom_emoji?
+ 
++  has_one :custom_emoji, serializer: REST::CustomEmojiSerializer, if: :custom_emoji?
++
+   def count
+     object.respond_to?(:count) ? object.count : 0
+   end
+diff --git a/app/services/delete_account_service.rb b/app/services/delete_account_service.rb
+index 84a4ec2..03730d1 100644
+--- a/app/services/delete_account_service.rb
++++ b/app/services/delete_account_service.rb
+@@ -241,6 +241,11 @@ class DeleteAccountService < BaseService
+       @account.requested_deletion_at ||= Time.now.utc
+     end
+ 
++    if @account.local?
++      CustomEmoji.where(created_by_id: @account.id).update_all(created_by_id: nil)
++      CustomEmoji.where(updated_by_id: @account.id).update_all(updated_by_id: nil)
++    end
++
+     @account.silenced_at         = nil
+     @account.locked              = false
+     @account.memorial            = false
+diff --git a/app/validators/url_validator.rb b/app/validators/url_validator.rb
+index f88a370..20732f4 100644
+--- a/app/validators/url_validator.rb
++++ b/app/validators/url_validator.rb
+@@ -3,29 +3,14 @@
+ class URLValidator < ActiveModel::EachValidator
+   VALID_SCHEMES = %w(http https).freeze
+ 
+-  def validate_each(record, attribute, value)
+-    @value = value
+-
+-    record.errors.add(attribute, :invalid) unless compliant_url?
+-  end
+-
+-  private
+-
+-  def compliant_url?
+-    parsed_url.present? && valid_url_scheme? && valid_url_host?
+-  end
+-
+-  def parsed_url
+-    Addressable::URI.parse(@value)
++  def self.compliant?(value)
++    url = Addressable::URI.parse(value)
++    url.present? && VALID_SCHEMES.include?(url.scheme) && url.host.present?
+   rescue Addressable::URI::InvalidURIError
+     false
+   end
+ 
+-  def valid_url_scheme?
+-    VALID_SCHEMES.include?(parsed_url.scheme)
+-  end
+-
+-  def valid_url_host?
+-    parsed_url.host.present?
++  def validate_each(record, attribute, value)
++    record.errors.add(attribute, :invalid) unless self.class.compliant?(value)
+   end
+ end
+diff --git a/app/workers/custom_emoji_image_cleanup_worker.rb b/app/workers/custom_emoji_image_cleanup_worker.rb
+new file mode 100644
+index 0000000..3f81a43
+--- /dev/null
++++ b/app/workers/custom_emoji_image_cleanup_worker.rb
+@@ -0,0 +1,23 @@
++# frozen_string_literal: true
++
++class CustomEmojiImageCleanupWorker
++  include Sidekiq::Worker
++
++  def self.remove(attributes, strict: false)
++    new.perform(attributes)
++  rescue => e
++    Rails.logger.warn("Could not remove obsolete custom emoji image: #{e.class}")
++    begin
++      perform_async(attributes)
++    rescue Redis::BaseError, RedisClient::Error => redis_error
++      # The database transaction has already finished. Preserve its outcome
++      # and leave the storage key available for the orphan check.
++      Rails.logger.error("Could not enqueue custom emoji cleanup: #{redis_error.class} #{attributes.inspect}")
++    end
++    raise if strict
++  end
++
++  def perform(attributes)
++    AttachmentBatch.new(CustomEmoji, [CustomEmoji.new(attributes)]).remove_files(strict: true)
++  end
++end
+diff --git a/config/locales/custom/custom-emoji-metadata.server/en.yml b/config/locales/custom/custom-emoji-metadata.server/en.yml
+new file mode 100644
+index 0000000..71a69bc
+--- /dev/null
++++ b/config/locales/custom/custom-emoji-metadata.server/en.yml
+@@ -0,0 +1,16 @@
++---
++en:
++  activerecord:
++    errors:
++      models:
++        custom_emoji:
++          attributes:
++            localizations:
++              invalid: must use valid, unique language tags
++            related_links:
++              invalid: must contain only HTTP or HTTPS URLs
++  admin:
++    custom_emojis:
++      copy_denied: The original server does not allow copying this emoji.
++      copy_skipped: 'Could not copy these emojis: %{shortcodes}'
++      invalid_target: This action is not available for this emoji.
+diff --git a/spec/controllers/concerns/api/error_handling_spec.rb b/spec/controllers/concerns/api/error_handling_spec.rb
+index 496f386..1adf533 100644
+--- a/spec/controllers/concerns/api/error_handling_spec.rb
++++ b/spec/controllers/concerns/api/error_handling_spec.rb
+@@ -31,7 +31,7 @@ RSpec.describe Api::ErrorHandling do
+       Mastodon::UnexpectedResponseError => 503,
+       Mastodon::ValidationError => 422,
+       OpenSSL::SSL::SSLError => 503,
+-      Seahorse::Client::NetworkingError => 503,
++      Seahorse::Client::NetworkingError.new(Errno::ECONNRESET.new) => 503,
+       Stoplight::Error::RedLight.new(:name, cool_off_time: 1, retry_after: 1) => 503,
+     }.each do |error, code|
+       it "Handles error class of #{error}" do
+diff --git a/spec/lib/attachment_batch_spec.rb b/spec/lib/attachment_batch_spec.rb
+new file mode 100644
+index 0000000..b40c955
+--- /dev/null
++++ b/spec/lib/attachment_batch_spec.rb
+@@ -0,0 +1,21 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe AttachmentBatch do
++  it 'keeps the row when S3 accepts a strict batch but fails to delete an object' do
++    emoji = Fabricate(:custom_emoji)
++    image = Paperclip::Attachment.new(:image, emoji, storage: :s3, bucket: 'test', s3_region: 'us-east-1', s3_options: { stub_responses: true })
++    allow(emoji).to receive(:image).and_return(image)
++    allow(Paperclip::Attachment).to receive(:default_options).and_return(Paperclip::Attachment.default_options.merge(storage: :s3))
++    stub_const('AttachmentBatch::MAX_RETRY', 1)
++    image.s3_bucket.client.stub_responses(:delete_objects, { errors: [{ key: image.style_name_as_path(:original), code: 'AccessDenied' }] }, {})
++
++    batch = described_class.new(CustomEmoji, [emoji])
++    expect { batch.delete(strict: true) }.to raise_error(IOError)
++    expect(CustomEmoji.exists?(emoji.id)).to be(true)
++
++    batch.delete(strict: true)
++    expect(CustomEmoji.exists?(emoji.id)).to be(false)
++  end
++end
+diff --git a/spec/lib/mastodon/cli/emoji_spec.rb b/spec/lib/mastodon/cli/emoji_spec.rb
+index 48911f9..c62133c 100644
+--- a/spec/lib/mastodon/cli/emoji_spec.rb
++++ b/spec/lib/mastodon/cli/emoji_spec.rb
+@@ -61,6 +61,19 @@ RSpec.describe Mastodon::CLI::Emoji do
+       let(:action) { :import }
+       let(:arguments) { [import_path] }
+ 
++      it 'keeps an existing emoji unless overwrite is explicit and preserves its metadata on replacement', :attachment_processing do
++        existing = Fabricate(:custom_emoji, shortcode: 'platinum_arch', display_name: 'Arch', copy_permission: :deny, localizations: { ko: { alt_text: '그림' } })
++        path = existing.image.path
++        expect { subject }.to output_results('skipped 1')
++        expect(existing.reload.image.path).to eq(path)
++
++        expect { described_class.new.invoke(action, arguments, overwrite: true) }.to output_results('Imported 1')
++        expect(existing.reload.image.path).to_not eq(path)
++        expect(existing).to have_attributes(display_name: 'Arch', copy_permission: 'deny', localizations: { 'ko' => { 'alt_text' => '그림' } })
++        expect(existing.image).to be_exists
++        expect(File.exist?(path)).to be(false)
++      end
++
+       it 'reports about imported emoji' do
+         expect { subject }
+           .to output_results('Imported 1')
+diff --git a/spec/locales/custom_locale_spec.rb b/spec/locales/custom_locale_spec.rb
+index d652fa4..5458001 100644
+--- a/spec/locales/custom_locale_spec.rb
++++ b/spec/locales/custom_locale_spec.rb
+@@ -73,7 +73,9 @@ RSpec.describe 'Custom locale overrides' do # rubocop:disable RSpec/DescribeClas
+       custom_unsupported_locale_file.to_s,
+     ]
+ 
+-    expect(Mastodon::CustomLocaleOverrides.paths).to eq(expected_paths)
++    # Other installed features can ship their own locale directories.
++    installed = custom_locale_root.glob('**/*.{rb,yml}').reject { |path| path.dirname == spec_locale_dir }
++    expect(Mastodon::CustomLocaleOverrides.paths).to eq((expected_paths + installed.map(&:to_s)).sort)
+   end
+ 
+   it 'loads custom locale files after upstream locale files' do
+diff --git a/spec/models/custom_emoji_management_spec.rb b/spec/models/custom_emoji_management_spec.rb
+new file mode 100644
+index 0000000..cb3051d
+--- /dev/null
++++ b/spec/models/custom_emoji_management_spec.rb
+@@ -0,0 +1,165 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe CustomEmoji, :management do
++  let(:account) { Fabricate(:admin_user).account }
++  let(:editor) { Fabricate(:admin_user).account }
++  let(:remote) do
++    Fabricate(:custom_emoji, domain: 'remote.test', shortcode: 'wave', uri: 'https://remote.test/emojis/7',
++                             copy_permission: 'conditional', source_url: 'https://art.test/', usage_info: 'Include credit', description: 'Private',
++                             keywords: ['hello'], localizations: { ko: { display_name: '인사' } })
++  end
++
++  it 'copies public values, translations and the direct source ID without linking the records', :attachment_processing do
++    local = remote.copy!(account: account)
++    expect(local).to have_attributes(domain: nil, based_on_uri: remote.uri, uri: nil, description: nil, created_by: account, updated_by: account)
++    expect(File.identical?(local.image.path, remote.image.path)).to be(false)
++    expect(File.binread(local.image.path)).to eq(File.binread(remote.image.path))
++    expect(local.reload.localizations).to eq(remote.localizations)
++    expect(local).to have_attributes(copy_permission: 'conditional', usage_info: remote.usage_info, source_url: remote.source_url, keywords: remote.keywords)
++    remote.destroy!
++    expect(local.reload.localizations).to include('ko' => { 'display_name' => '인사' })
++    expect(local.image).to be_exists
++  end
++
++  it 'distinguishes a missing S3 object from a storage failure when reading an image' do
++    image = Paperclip::Attachment.new(:image, remote, storage: :s3, bucket: 'test', s3_region: 'us-east-1', s3_options: { stub_responses: true })
++    bytes = file_fixture('emojo.png').binread
++    image.s3_bucket.client.stub_responses(:get_object, 'NoSuchKey', 'SlowDown', { body: bytes })
++
++    expect { CustomEmoji::ImageStorage.open_original(image, &:read) }.to raise_error(Errno::ENOENT)
++    expect { CustomEmoji::ImageStorage.open_original(image, &:read) }.to raise_error(Aws::S3::Errors::SlowDown)
++    expect(CustomEmoji::ImageStorage.open_original(image, &:read)).to eq(bytes)
++  end
++
++  it 'refuses denied or local sources and does not replace a conflicting local emoji' do
++    local = Fabricate(:custom_emoji, shortcode: remote.shortcode)
++    expect { remote.copy!(account: account) }.to raise_error(ActiveRecord::RecordInvalid)
++    expect { local.copy!(account: account) }.to raise_error(CustomEmoji::CopyError) { |e| expect(e.reason).to eq(:invalid_target) }
++    renamed = remote.copy!(account: account, shortcode: 'waving_cat')
++    expect(renamed).to have_attributes(shortcode: 'waving_cat', based_on_uri: remote.uri)
++    remote.update!(copy_permission: :deny)
++    expect { remote.copy!(account: account) }.to raise_error(CustomEmoji::CopyError) { |e| expect(e.reason).to eq(:copy_denied) }
++    expect(local.reload.description).to be_nil
++    expect(account.action_logs.pluck(:target_id)).to eq([renamed.id])
++  end
++
++  it 'copies without requiring an HTTP source or a policy' do
++    [nil, 'urn:example:cat'].each_with_index do |uri, index|
++      remote.update!(uri: uri, copy_permission: :unspecified)
++      expect(remote.copy!(shortcode: "wave_#{index}")).to have_attributes(based_on_uri: uri, copy_permission: 'unspecified')
++    end
++  end
++
++  it 'only records actual changes, attributing translations and combining changes into one action' do
++    local = remote.copy!(account: account)
++    local.localizations = { ko: { display_name: '인사' } }
++    expect(local.save_as!(editor)).to be(false)
++    expect(local.reload.updated_by).to eq(account)
++
++    local.localizations = { ko: { display_name: '새 이름' }, en: { alt_text: 'Hi' } }
++    local.save_as!(editor)
++    expect(local.reload).to have_attributes(created_by: account, updated_by: editor)
++    local.assign_attributes(disabled: true, description: 'Never in the log', credit_text: 'By A')
++    local.save_as!(editor)
++    local.destroy_as!(editor)
++
++    logs = Admin::ActionLog.where(target_type: 'CustomEmoji', target_id: local.id).order(:id)
++    expect(logs.map(&:action)).to eq(%i(create update disable destroy))
++    expect(logs.map(&:recorded_changes)).to all(be_nil)
++    expect(logs.map(&:attributes).to_json).to_not include('Never in the log')
++    expect(logs.map(&:attributes).to_json).to_not include(remote.uri)
++  end
++
++  it 'leaves the creator and editor intact for remote state changes' do
++    remote.assign_attributes(disabled: true)
++    remote.save_as!(editor)
++    expect(remote.reload).to have_attributes(created_by_id: nil, updated_by_id: nil)
++    expect(editor.action_logs.last.action).to eq(:disable)
++  end
++
++  it 'clears the correct references when the deleted account row is retained' do
++    local = remote.copy!(account: account)
++    local.description = 'Edited'
++    local.save_as!(editor)
++    DeleteAccountService.new.call(account, skip_side_effects: true)
++    expect(Account.exists?(account.id)).to be(true)
++    expect(local.reload).to have_attributes(created_by_id: nil, updated_by_id: editor.id)
++  end
++
++  it 'retries a failed file deletion without rolling back a committed replacement', :attachment_processing do
++    emoji = Fabricate(:custom_emoji)
++    old_path = emoji.image.path
++    allow(FileUtils).to receive(:remove_file).and_call_original
++    allow(FileUtils).to receive(:remove_file).with(old_path, false).and_raise(Errno::EACCES)
++    expect { emoji.update!(image: file_fixture('600x400.png').open) }.to change(CustomEmojiImageCleanupWorker.jobs, :size).by(1)
++    expect(emoji.reload.image).to be_exists
++    expect(File.exist?(old_path)).to be(true)
++    allow(FileUtils).to receive(:remove_file).with(old_path, false).and_call_original
++    CustomEmojiImageCleanupWorker.drain
++    expect(File.exist?(old_path)).to be(false)
++    expect(emoji.image).to be_exists
++  end
++
++  it 'cleans up the new image on rollback and only removes the previous image after commit', :attachment_processing do
++    local = Fabricate(:custom_emoji)
++    previous_paths = %i(original static).map { |style| local.image.path(style) }
++    new_paths = nil
++
++    described_class.transaction(requires_new: true) do
++      local.image = file_fixture('600x400.png').open
++      local.save_as!(editor)
++      new_paths = %i(original static).map { |style| local.image.path(style) }
++      expect((previous_paths + new_paths).all? { |path| File.exist?(path) }).to be(true)
++      raise ActiveRecord::Rollback
++    end
++
++    expect(new_paths.none? { |path| File.exist?(path) }).to be(true)
++    expect(previous_paths.all? { |path| File.exist?(path) }).to be(true)
++    expect(local.reload).to have_attributes(width: 128, height: 125, updated_by_id: nil)
++    expect(Admin::ActionLog.where(target: local)).to be_empty
++    described_class.find(local.id).update!(image: file_fixture('600x400.png').open)
++    expect(previous_paths.none? { |path| File.exist?(path) }).to be(true)
++  end
++
++  it 'reports a failed file deletion after removing the row and retries only the obsolete files', :attachment_processing do
++    emoji = Fabricate(:custom_emoji)
++    paths = %i(original static).map { |style| emoji.image.path(style) }
++    allow(FileUtils).to receive(:remove_file).and_call_original
++    allow(FileUtils).to receive(:remove_file).with(paths.last, false).and_raise(Errno::EACCES)
++    expect { emoji.destroy_as!(editor) }.to raise_error(Errno::EACCES)
++    expect(described_class.exists?(emoji.id)).to be(false)
++    expect(editor.action_logs.where(target: emoji).sole.action).to eq(:destroy)
++    expect(File.exist?(paths.last)).to be(true)
++
++    replacement = Fabricate(:custom_emoji, shortcode: emoji.shortcode)
++    allow(FileUtils).to receive(:remove_file).with(paths.last, false).and_call_original
++    CustomEmojiImageCleanupWorker.drain
++    expect(paths.none? { |path| File.exist?(path) }).to be(true)
++    expect(replacement.image).to be_exists
++  end
++
++  it 'keeps both files if the deletion transaction rolls back', :attachment_processing do
++    emoji = Fabricate(:custom_emoji)
++    paths = %i(original static).map { |style| emoji.image.path(style) }
++    described_class.transaction(requires_new: true) do
++      emoji.destroy_as!(editor)
++      raise ActiveRecord::Rollback
++    end
++
++    expect(described_class.exists?(emoji.id)).to be(true)
++    expect(paths.all? { |path| File.exist?(path) }).to be(true)
++    expect(Admin::ActionLog.where(target: emoji)).to be_empty
++  end
++
++  it 'allows explicit deletion through the attachment as used by Azure batch cleanup', :attachment_processing do
++    image = Fabricate(:custom_emoji).image
++    paths = %i(original static).map { |style| image.path(style) }
++    expect(paths.all? { |path| File.exist?(path) }).to be(true)
++
++    image.destroy
++
++    expect(paths.none? { |path| File.exist?(path) }).to be(true)
++  end
++end
+diff --git a/spec/models/custom_emoji_metadata_spec.rb b/spec/models/custom_emoji_metadata_spec.rb
+new file mode 100644
+index 0000000..247d0e5
+--- /dev/null
++++ b/spec/models/custom_emoji_metadata_spec.rb
+@@ -0,0 +1,135 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe CustomEmoji, :metadata do
++  let(:emoji) { Fabricate(:custom_emoji, shortcode: 'cat_wave') }
++
++  describe 'limits' do
++    {
++      display_name: 100, alt_text: 500, description: 2000, license_text: 1024,
++      copyright_notice: 1000, credit_text: 1000, usage_info: 5000,
++      keywords: 128, creators: 200, source_url: 2048, license_url: 2048, related_links: 2048, based_on_uri: 2048
++    }.each do |field, max|
++      it "checks #{field} by characters per value without a database length limit" do
++        expect(described_class.columns_hash.fetch(field.to_s).limit).to be_nil
++        [max - 1, max, max + 1].each do |size|
++          value = %i(source_url license_url related_links based_on_uri).include?(field) ? 'https://example.org/'.ljust(size, 'a') : '🐈' * size
++          emoji[field] = %i(keywords creators related_links).include?(field) ? [value] : value
++          expect(emoji.valid?).to eq(size <= max)
++        end
++      end
++    end
++
++    it 'checks translated values separately' do
++      translation = emoji.translations.build(language: 'ko', display_name: '나' * 100, alt_text: '猫' * 500)
++      expect(translation).to be_valid
++      translation.display_name += '나'
++      translation.alt_text += '猫'
++      expect(translation).to_not be_valid
++      expect(translation.errors.attribute_names).to contain_exactly(:display_name, :alt_text)
++    end
++  end
++
++  it 'normalizes lists without splitting commas or limiting the item count' do
++    emoji.update!(keywords: [' Cat ', '', 'cat', 'Cat', '  ', 'a  b', 'cat '], creators: [' A, B ', 'A, B', 'a, b'], related_links: [' https://ex.org/A%2Fb/?q=X#top ', '', 'https://ex.org/A%2Fb/?q=X#top', 'http://ex.org/a'])
++    expect(emoji.reload).to have_attributes(keywords: ['Cat', 'cat', 'a  b'], creators: ['A, B', 'a, b'], related_links: ['https://ex.org/A%2Fb/?q=X#top', 'http://ex.org/a'])
++    emoji.update!(keywords: Array.new(51, &:to_s), creators: Array.new(21, &:to_s), related_links: Array.new(21) { |i| "https://ex.org/#{i}" })
++    expect(emoji.reload).to have_attributes(keywords: have_attributes(size: 51), creators: have_attributes(size: 21), related_links: have_attributes(size: 21))
++    emoji.update!(keywords: ['　Cat　', 'Cat', 'Cat　'], creators: ['　A　B　', 'A　B'])
++    expect(emoji.reload).to have_attributes(keywords: ['Cat'], creators: ['A　B'])
++    emoji.update!(keywords: [], creators: [' '], related_links: [])
++    expect(emoji.reload).to have_attributes(keywords: nil, creators: nil, related_links: nil)
++  end
++
++  it 'requires absolute HTTP(S) links but keeps an opaque original ID' do
++    emoji.assign_attributes(source_url: '../cat', license_url: 'https:///cat', related_links: ['https://ex.org', 'ftp://ex.org'], based_on_uri: 'urn:example:cat')
++    expect(emoji).to_not be_valid
++    expect(emoji.errors.attribute_names).to contain_exactly(:source_url, :license_url, :related_links)
++    emoji.update!(source_url: nil, license_url: nil, related_links: nil)
++    expect(emoji.reload.based_on_uri).to eq('urn:example:cat')
++  end
++
++  it 'round trips independent enum values using the published integer codes' do
++    expect(emoji).to be_brightness_unspecified.and be_copy_permission_unspecified
++    %w(unspecified neutral dark light).zip(%w(unspecified allow deny conditional)).each_with_index do |(brightness, permission), index|
++      emoji.update!(brightness: brightness, copy_permission: permission)
++      expect(emoji.reload.attributes_before_type_cast.values_at('brightness', 'copy_permission')).to eq([index, index])
++      expect(emoji).to have_attributes(brightness: brightness, copy_permission: permission)
++      expect(REST::CustomEmojiSerializer.new(emoji).as_json).to include(brightness: brightness, copy_permission: permission)
++    end
++  end
++
++  it 'normalizes language tags before checking for duplicate edits' do
++    emoji.update!(localizations: { 'en-gb' => { display_name: 'Cat' }, 'en' => { alt_text: 'Wave' } })
++    expect(emoji.reload.localizations).to eq('en-GB' => { 'display_name' => 'Cat' }, 'en' => { 'alt_text' => 'Wave' })
++    expect(emoji.update(localizations: { 'en-gb' => { alt_text: 'A' }, 'en-GB' => { alt_text: 'B' } })).to be(false)
++    expect(emoji.reload.update(localizations: { 'invalid_tag' => { alt_text: 'A' } })).to be(false)
++    expect(emoji.reload.update(alt_text: 'Valid')).to be(true)
++  end
++
++  it 'rejects invalid characters and checks private tags at the PostgreSQL index boundary' do
++    expect(CustomEmojiTranslation.normalize_language('en-us/')).to be_nil
++    prefix = "x-#{Array.new(297) { SecureRandom.hex(4) }.join('-')}"
++    [2683, 2684, 2685].each do |length|
++      tag = "#{prefix}-abc-".ljust(length, 'a')
++      expect(emoji.reload.update(localizations: { tag => { alt_text: 'Translated' } })).to eq(length <= 2684)
++    end
++  end
++
++  it 'preserves extensions and private tags and rejects repeated variants and singletons' do
++    expect(CustomEmojiTranslation.normalize_language('SR-lATn-rs-u-nu-latn-x-Us')).to eq('sr-Latn-RS-u-nu-latn-x-us')
++    expect(CustomEmojiTranslation.normalize_language('x-artist')).to eq('x-artist')
++    expect(CustomEmojiTranslation.normalize_language('en-GB-OED')).to eq('en-GB-oed')
++    expect(CustomEmojiTranslation.normalize_language('en-1901-1901')).to be_nil
++    expect(CustomEmojiTranslation.normalize_language('en-a-us-A-ca')).to be_nil
++  end
++
++  it 'selects each field by exact tag and parents and never substitutes a sibling region' do
++    emoji.update!(display_name: 'Cat', alt_text: 'Wave', localizations: {
++      'zh-CN' => { display_name: 'CN' }, 'zh-Hant-TW' => { display_name: 'TW' }, 'zh-Hant' => { alt_text: 'Hant' }
++    })
++    expect(emoji.localized_metadata('zh-TW')).to eq(display_name: 'Cat', alt_text: 'Wave', spoken: 'Wave')
++    emoji.update!(localizations: { zh: { display_name: 'ZH', alt_text: 'ZH alt' } })
++    expect(emoji.localized_metadata('zh-TW')).to eq(display_name: 'ZH', alt_text: 'ZH alt', spoken: 'ZH alt')
++    expect(emoji.localized_metadata('zh-Hant-TW')).to eq(display_name: 'TW', alt_text: 'Hant', spoken: 'Hant')
++  end
++
++  it 'uses translated speech first and deletes a translation when both fields are empty' do
++    emoji.update!(display_name: 'Cat', alt_text: 'Wave', localizations: { ko: { display_name: '이름', alt_text: '대체' }, en: { alt_text: 'EN' } })
++    expect(emoji.localized_metadata(:ko)[:spoken]).to eq('대체')
++    emoji.update!(localizations: { ko: { alt_text: '' } })
++    expect(emoji.reload.localized_metadata(:ko)).to eq(display_name: '이름', alt_text: 'Wave', spoken: '이름')
++    emoji.update!(localizations: { ko: { display_name: nil } })
++    expect(emoji.reload.localizations.keys).to eq(['en'])
++    expect(emoji.localized_metadata(:ko)[:spoken]).to eq('Wave')
++    emoji.update!(alt_text: '')
++    expect(emoji.localized_metadata(:ko)[:spoken]).to eq('Cat')
++    emoji.update!(display_name: nil)
++    expect(emoji.localized_metadata(:ko)[:spoken]).to eq(':cat_wave:')
++  end
++
++  it 'touches the parent on translation changes but not on empty or identical patches' do
++    emoji.update!(localizations: { ko: { display_name: '이름' } })
++    travel 1.minute do
++      expect { emoji.update!(localizations: { ko: {}, en: {} }) }.to_not(change { emoji.reload.updated_at })
++      expect { emoji.update!(localizations: { ko: { display_name: '이름' } }) }.to_not(change { emoji.reload.updated_at })
++      expect { emoji.update!(localizations: { ko: { display_name: '새 이름' } }) }.to(change { emoji.reload.updated_at })
++    end
++    travel 2.minutes do
++      expect { emoji.update!(localizations: { ko: { display_name: nil } }) }.to(change { emoji.reload.updated_at })
++    end
++  end
++
++  it 'measures the original only on image writes and clears both dimensions on failed measurement', :attachment_processing do
++    expect(emoji.reload).to have_attributes(width: 128, height: 125)
++    emoji.update!(image: file_fixture('600x400.webp').open)
++    expect(emoji.reload).to have_attributes(width: 600, height: 400)
++    emoji.image = file_fixture('emojo.png').open
++    allow(FastImage).to receive(:size).and_return(nil)
++    emoji.save!
++    expect(emoji.reload).to have_attributes(width: nil, height: nil)
++    emoji.update!(display_name: 'Still unmeasured')
++    expect(emoji.reload).to have_attributes(width: nil, height: nil)
++  end
++end
+diff --git a/spec/models/form/custom_emoji_batch_spec.rb b/spec/models/form/custom_emoji_batch_spec.rb
+index ca9740d..9ece2ef 100644
+--- a/spec/models/form/custom_emoji_batch_spec.rb
++++ b/spec/models/form/custom_emoji_batch_spec.rb
+@@ -95,12 +95,37 @@ RSpec.describe Form::CustomEmojiBatch do
+     end
+ 
+     describe 'the copy action' do
+-      let(:custom_emoji) { Fabricate(:custom_emoji) }
++      let!(:custom_emoji) { Fabricate(:custom_emoji, domain: 'remote.example') }
+       let(:options) { { action: 'copy', custom_emoji_ids: [custom_emoji.id] } }
+ 
++      it 'copies only eligible remote emoji without stopping the batch or overwriting a name' do
++        sources = %w(allow deny conditional unspecified).map do |policy|
++          Fabricate(:custom_emoji, domain: 'example.com', shortcode: policy, copy_permission: policy)
++        end
++        local = Fabricate(:custom_emoji, shortcode: custom_emoji.shortcode)
++        subject.custom_emoji_ids += sources.map(&:id)
++        expect { subject.save }.to change { CustomEmoji.local.count }.by(3)
++        expect(subject.skipped).to contain_exactly('deny', custom_emoji.shortcode)
++        expect(CustomEmoji.local.where.not(id: local.id).map(&:copy_permission)).to contain_exactly('allow', 'conditional', 'unspecified')
++        expect(account.action_logs.count).to eq(3)
++      end
++
++      it 'continues after a source file went missing' do
++        other = Fabricate(:custom_emoji, domain: 'example.com')
++        subject.custom_emoji_ids << other.id
++        FileUtils.rm_f(custom_emoji.image.path)
++        subject.save
++        expect(subject.skipped).to eq([custom_emoji.shortcode])
++        expect(CustomEmoji.local.sole.shortcode).to eq(other.shortcode)
++        expect(account.action_logs.count).to eq(1)
++      end
++
+       it 'makes a copy of the emoji' do
+         expect { subject.save }
+-          .to change(CustomEmoji, :count).by(1)
++          .to change { CustomEmoji.local.count }.by(1)
++          .and not_change(CustomEmoji.remote, :count)
++
++        expect(CustomEmoji.local.last).to have_attributes(shortcode: custom_emoji.shortcode, created_by: account, updated_by: account)
+       end
+     end
+ 
+diff --git a/spec/requests/api/v1/custom_emoji_metadata_spec.rb b/spec/requests/api/v1/custom_emoji_metadata_spec.rb
+new file mode 100644
+index 0000000..e4f799d
+--- /dev/null
++++ b/spec/requests/api/v1/custom_emoji_metadata_spec.rb
+@@ -0,0 +1,105 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'Public emoji metadata' do
++  include_context 'with API authentication', oauth_scopes: 'read'
++
++  let(:emoji) do
++    Fabricate(:custom_emoji, shortcode: 'cat_wave', keywords: %w(hello 안녕), description: 'hidden note',
++                             based_on_uri: 'https://remote.example/emoji/private', related_links: ['https://art.example/'],
++                             created_by: user.account, updated_by: user.account, localizations: { ko: { display_name: '인사' }, en: { alt_text: 'Wave' } })
++  end
++
++  it 'returns the same public fields on the list, account and status, for authenticated and anonymous readers' do
++    owner = Fabricate(:account, display_name: ":#{emoji.shortcode}:")
++    status = Fabricate(:status, text: ":#{emoji.shortcode}:", account: owner)
++    get api_v1_custom_emojis_path
++    entry = response.parsed_body.first
++    expect(entry).to include(
++      'id' => emoji.id.to_s, 'width' => 128, 'height' => 125, 'display_name' => '', 'alt_text' => '',
++      'keywords' => %w(hello 안녕), 'localizations' => { 'ko' => { 'display_name' => '인사' }, 'en' => { 'alt_text' => 'Wave' } },
++      'brightness' => 'unspecified', 'creators' => [], 'source_url' => nil, 'related_links' => ['https://art.example/'],
++      'license_url' => nil, 'license_text' => '', 'copyright_notice' => '', 'credit_text' => '', 'usage_info' => '', 'copy_permission' => 'unspecified'
++    )
++    expect(entry.keys & %w(description created_by_id updated_by_id based_on_uri thumbhash)).to be_empty
++
++    [headers, {}].each do |auth|
++      get api_v1_account_path(owner.id), headers: auth
++      expect(response).to have_http_status(200), response.body
++      expect(response.parsed_body['emojis']).to eq([entry])
++      get api_v1_status_path(status.id), headers: auth
++      expect(response).to have_http_status(200), response.body
++      expect(response.parsed_body['emojis']).to eq([entry])
++    end
++  end
++
++  it 'does not reuse a public list cached by the previous release' do
++    old_list = [{ shortcode: emoji.shortcode, url: emoji.image.url, static_url: emoji.image.url(:static), visible_in_picker: true }]
++    Rails.cache.write('api/v1/custom_emojis/index', old_list.to_json, raw: true)
++
++    get api_v1_custom_emojis_path
++
++    expect(response.parsed_body.first).to include('id' => emoji.id.to_s, 'brightness' => 'unspecified')
++    expect(response.parsed_body.first.dig('localizations', 'ko', 'display_name')).to eq('인사')
++  end
++
++  it 'reloads pre-migration emoji records cached without metadata' do
++    previous = CustomEmoji.select(:id, :domain, :shortcode).find(emoji.id)
++    expect(EntityCache.instance.to_key(:emoji, 'Cat_Wave', nil)).to eq('emoji:cat_wave')
++    Rails.cache.write('emoji:cat_wave', previous)
++
++    current = CustomEmoji.from_text(':cat_wave:').first
++
++    expect(current.keywords).to eq(%w(hello 안녕))
++    expect(current.association(:translations)).to be_loaded
++    expect(Rails.cache.read('emoji:cat_wave').keywords).to eq(%w(hello 안녕))
++    expect(current.localized_metadata(:ko)[:spoken]).to eq('인사')
++  end
++
++  it 'preloads translations once for the whole list and once for multiple cache misses' do
++    5.times { |i| Fabricate(:custom_emoji, shortcode: "cat_#{i}", localizations: { en: { display_name: 'Cat' } }) }
++    queries = []
++    capture = ->(*args) { queries << args.last[:sql] if args.last[:sql].include?('FROM "custom_emoji_translations"') }
++    ActiveSupport::Notifications.subscribed(capture, 'sql.active_record') do
++      get api_v1_custom_emojis_path
++      expect(response.parsed_body.size).to eq(5)
++      expect(queries.size).to eq(1)
++      twice = Array.new(2) { CustomEmoji.from_text(':cat_0: :cat_1: :cat_2:').map(&:localizations) }
++      expect(twice.first.size).to eq(3)
++      expect(twice.first).to eq(twice.last)
++      expect(queries.size).to eq(2)
++    end
++  end
++
++  it 'invalidates both the public list and entity cache when only a translation changes' do
++    emoji
++    get api_v1_custom_emojis_path, headers: { 'Accept-Language' => 'en' }
++    expect(response.parsed_body.first.dig('localizations', 'ko', 'display_name')).to eq('인사')
++    expect(Rails.cache.exist?(CustomEmoji::Metadata::LIST_CACHE_KEY)).to be(true)
++    expect(CustomEmoji.from_text(':cat_wave:').first.localized_metadata(:ko)[:spoken]).to eq('인사')
++    emoji.update!(localizations: { ko: { display_name: '새 이름' } })
++    get api_v1_custom_emojis_path, headers: { 'Accept-Language' => 'ko' }
++    expect(response.parsed_body.first.dig('localizations', 'ko', 'display_name')).to eq('새 이름')
++    expect(CustomEmoji.from_text(':cat_wave:').first.localized_metadata(:ko)[:spoken]).to eq('새 이름')
++    emoji.update!(localizations: { ko: { display_name: '' } })
++    get api_v1_custom_emojis_path
++    expect(response.parsed_body.first['localizations'].keys).to eq(['en'])
++    expect(CustomEmoji.from_text(':cat_wave:').first.localized_metadata(:ko)[:spoken]).to eq(':cat_wave:')
++  end
++
++  it 'includes metadata only for custom announcement reactions on first load and streaming' do
++    emoji.update!(visible_in_picker: false)
++    announcement = Fabricate(:announcement)
++    custom = Fabricate(:announcement_reaction, announcement: announcement, name: emoji.shortcode)
++    unicode = Fabricate(:announcement_reaction, announcement: announcement, name: '👍')
++    get api_v1_announcements_path, headers: headers
++    reactions = response.parsed_body.first['reactions'].index_by { |reaction| reaction['name'] }
++    expect(reactions.fetch('👍')).to_not have_key('custom_emoji')
++    nested = reactions.fetch('cat_wave').fetch('custom_emoji')
++    expect(nested['id']).to eq(emoji.id.to_s)
++    expect(nested.keys & %w(description created_by_id updated_by_id based_on_uri)).to be_empty
++    expect(InlineRenderer.render(custom, nil, :reaction).as_json['custom_emoji']).to eq(nested)
++    expect(InlineRenderer.render(unicode, nil, :reaction).as_json).to_not have_key('custom_emoji')
++  end
++end

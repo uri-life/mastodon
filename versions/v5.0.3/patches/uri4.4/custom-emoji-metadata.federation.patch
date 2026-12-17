@@ -1,0 +1,1585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Wed, 16 Dec 2026 23:35:06 +0900
+Subject: [PATCH] Federate custom emoji metadata and refresh remote caches
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/accounts_controller.rb b/app/controllers/accounts_controller.rb
+index a08bd1d..d05abce 100644
+--- a/app/controllers/accounts_controller.rb
++++ b/app/controllers/accounts_controller.rb
+@@ -36,7 +36,7 @@ class AccountsController < ApplicationController
+ 
+         record_reach!
+ 
+-        render_with_cache json: @account, content_type: 'application/activity+json', serializer: ActivityPub::ActorSerializer, adapter: ActivityPub::Adapter
++        render_with_cache json: @account, depends_on: @account.emojis, content_type: 'application/activity+json', serializer: ActivityPub::ActorSerializer, adapter: ActivityPub::Adapter
+       end
+     end
+   end
+diff --git a/app/controllers/activitypub/collections_controller.rb b/app/controllers/activitypub/collections_controller.rb
+index 5f3c131..e5bc809 100644
+--- a/app/controllers/activitypub/collections_controller.rb
++++ b/app/controllers/activitypub/collections_controller.rb
+@@ -17,7 +17,8 @@ class ActivityPub::CollectionsController < ActivityPub::BaseController
+     if @unauthorized
+       render json: collection_presenter, content_type: 'application/activity+json', serializer: ActivityPub::CollectionSerializer, adapter: ActivityPub::Adapter
+     else
+-      render_with_cache json: collection_presenter, content_type: 'application/activity+json', serializer: ActivityPub::CollectionSerializer, adapter: ActivityPub::Adapter
++      emojis = @items.grep(Status).flat_map(&:emojis) if params[:id] == 'featured'
++      render_with_cache json: collection_presenter, depends_on: emojis, content_type: 'application/activity+json', serializer: ActivityPub::CollectionSerializer, adapter: ActivityPub::Adapter
+     end
+   end
+ 
+diff --git a/app/controllers/concerns/cache_concern.rb b/app/controllers/concerns/cache_concern.rb
+index 484ccca..fb963e0 100644
+--- a/app/controllers/concerns/cache_concern.rb
++++ b/app/controllers/concerns/cache_concern.rb
+@@ -25,10 +25,11 @@ module CacheConcern
+     response.cache_control.replace(private: true, no_store: true)
+   end
+ 
+-  def render_with_cache(**options)
++  def render_with_cache(depends_on: nil, **options)
+     raise ArgumentError, 'Only JSON render calls are supported' unless options.key?(:json) || block_given?
+ 
+     key        = options.delete(:key) || [[params[:controller], params[:action]].join('/'), options[:json].respond_to?(:cache_key) ? options[:json].cache_key : nil, options[:fields]&.join(',')].compact.join(':')
++    key        = [key, ActiveSupport::Cache.expand_cache_key(depends_on)] if depends_on.present?
+     expires_in = options.delete(:expires_in) || 3.minutes
+     body       = Rails.cache.read(key, raw: true)
+ 
+diff --git a/app/controllers/emojis_controller.rb b/app/controllers/emojis_controller.rb
+index 72bc56d..305c599 100644
+--- a/app/controllers/emojis_controller.rb
++++ b/app/controllers/emojis_controller.rb
+@@ -7,7 +7,7 @@ class EmojisController < ApplicationController
+ 
+   def show
+     expires_in 3.minutes, public: true
+-    render_with_cache json: @emoji, content_type: 'application/activity+json', serializer: ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter
++    render_with_cache json: @emoji, depends_on: @emoji, content_type: 'application/activity+json', serializer: ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter
+   end
+ 
+   private
+diff --git a/app/controllers/statuses_controller.rb b/app/controllers/statuses_controller.rb
+index 7b1f63d..cde279a 100644
+--- a/app/controllers/statuses_controller.rb
++++ b/app/controllers/statuses_controller.rb
+@@ -32,14 +32,14 @@ class StatusesController < ApplicationController
+ 
+       format.json do
+         expires_in @status.quote&.pending? ? 5.seconds : 3.minutes, public: true if @status.distributable? && public_fetch_mode?
+-        render_with_cache json: @status, content_type: 'application/activity+json', serializer: ActivityPub::NoteSerializer, adapter: ActivityPub::Adapter
++        render_with_cache json: @status, depends_on: @status.emojis, content_type: 'application/activity+json', serializer: ActivityPub::NoteSerializer, adapter: ActivityPub::Adapter
+       end
+     end
+   end
+ 
+   def activity
+     expires_in 3.minutes, public: @status.distributable? && public_fetch_mode?
+-    render_with_cache json: @status, content_type: 'application/activity+json', serializer: activity_serializer, adapter: ActivityPub::Adapter
++    render_with_cache json: @status, depends_on: @status.proper.emojis, content_type: 'application/activity+json', serializer: activity_serializer, adapter: ActivityPub::Adapter
+   end
+ 
+   def embed
+diff --git a/app/helpers/context_helper.rb b/app/helpers/context_helper.rb
+index 6c0a867..1dbae2a 100644
+--- a/app/helpers/context_helper.rb
++++ b/app/helpers/context_helper.rb
+@@ -8,6 +8,27 @@ module ContextHelper
+     webfinger: 'https://purl.archive.org/socialweb/webfinger',
+   }.freeze
+ 
++  # Use full IRIs here. The actor's existing schema prefix denotes the hash
++  # namespace, while the emoji properties use the slash namespace.
++  EMOJI_METADATA = {
++    'label' => 'http://www.w3.org/2000/01/rdf-schema#label',
++    'labelMap' => { '@id' => 'http://www.w3.org/2000/01/rdf-schema#label', '@container' => '@language' },
++    'alternateName' => 'http://schema.org/alternateName',
++    'alternateNameMap' => { '@id' => 'http://schema.org/alternateName', '@container' => '@language' },
++    'keywords' => { '@id' => 'http://schema.org/keywords', '@container' => '@set' },
++    'brightness' => 'https://ns.uri.life/#brightness',
++    'creatorNames' => { '@id' => 'http://purl.org/dc/elements/1.1/creator', '@container' => '@set' },
++    'sourceUrl' => { '@id' => 'http://purl.org/dc/terms/source', '@type' => '@id' },
++    'relatedLink' => { '@id' => 'http://schema.org/relatedLink', '@type' => '@id', '@container' => '@set' },
++    'license' => { '@id' => 'http://schema.org/license', '@type' => '@id' },
++    '_misskey_license' => 'https://misskey-hub.net/ns#_misskey_license',
++    'freeText' => 'https://misskey-hub.net/ns#freeText',
++    'copyrightNotice' => 'http://schema.org/copyrightNotice',
++    'creditText' => 'http://schema.org/creditText',
++    'usageInfo' => 'http://schema.org/usageInfo',
++    'copyPermission' => 'http://fedibird.com/ns#copyPermission',
++  }.freeze
++
+   CONTEXT_EXTENSION_MAP = {
+     manually_approves_followers: { 'manuallyApprovesFollowers' => 'as:manuallyApprovesFollowers' },
+     sensitive: { 'sensitive' => 'as:sensitive' },
+@@ -73,7 +94,9 @@ module ContextHelper
+     actor_featured_collections: {
+       'featuredCollections' => { '@id' => 'https://w3id.org/fep/7aa9#featuredCollections', '@type' => '@id' },
+     },
+-  }.freeze
++  }.tap do |extensions|
++    extensions.fetch(:emoji).merge!(EMOJI_METADATA)
++  end.freeze
+ 
+   def full_context
+     serialized_context(NAMED_CONTEXT_MAP, CONTEXT_EXTENSION_MAP)
+diff --git a/app/helpers/json_ld_helper.rb b/app/helpers/json_ld_helper.rb
+index 1f8ec39..24414f5 100644
+--- a/app/helpers/json_ld_helper.rb
++++ b/app/helpers/json_ld_helper.rb
+@@ -122,7 +122,16 @@ module JsonLdHelper
+     graph.dump(:normalize)
+   end
+ 
+-  def compact(json, context = full_context)
++  # Misskey types freeText as schema:text. Keep its RDF datatype during
++  # compaction without creating an ambiguous @value object or changing our
++  # outbound context, which also supports plain strings.
++  def compaction_context
++    full_context.tap do |context|
++      context.last['misskeyFreeText'] = { '@id' => EMOJI_METADATA.fetch('freeText'), '@type' => 'http://schema.org#text' }
++    end
++  end
++
++  def compact(json, context = compaction_context)
+     JSON::LD::API.compact(json.without('signature'), context, documentLoader: method(:load_jsonld_context)).tap do |compacted|
+       compacted['signature'] = json['signature']
+     end
+diff --git a/app/lib/activitypub/activity/create.rb b/app/lib/activitypub/activity/create.rb
+index a68de52..cd5369b 100644
+--- a/app/lib/activitypub/activity/create.rb
++++ b/app/lib/activitypub/activity/create.rb
+@@ -268,21 +268,8 @@ class ActivityPub::Activity::Create < ActivityPub::Activity
+   def process_emoji(tag)
+     return if skip_download?
+ 
+-    custom_emoji_parser = ActivityPub::Parser::CustomEmojiParser.new(tag)
+-
+-    return if custom_emoji_parser.shortcode.blank? || custom_emoji_parser.image_remote_url.blank?
+-
+-    emoji = CustomEmoji.find_by(shortcode: custom_emoji_parser.shortcode, domain: @account.domain)
+-
+-    return unless emoji.nil? || custom_emoji_parser.image_remote_url != emoji.image_remote_url || (custom_emoji_parser.updated_at && custom_emoji_parser.updated_at >= emoji.updated_at)
+-
+-    begin
+-      emoji ||= CustomEmoji.new(domain: @account.domain, shortcode: custom_emoji_parser.shortcode, uri: custom_emoji_parser.uri)
+-      emoji.image_remote_url = custom_emoji_parser.image_remote_url
+-      emoji.save
+-    rescue Seahorse::Client::NetworkingError => e
+-      Rails.logger.warn "Error storing emoji: #{e}"
+-    end
++    @emoji_processor ||= ActivityPub::ProcessCustomEmojiService.new(@object, parent: @json, original: @options[:original_activity])
++    @emoji_processor.call(tag, @account.domain)
+   end
+ 
+   def process_tagged_collection(tag)
+diff --git a/app/lib/activitypub/activity/update.rb b/app/lib/activitypub/activity/update.rb
+index 70f8a69..c421224 100644
+--- a/app/lib/activitypub/activity/update.rb
++++ b/app/lib/activitypub/activity/update.rb
+@@ -23,7 +23,7 @@ class ActivityPub::Activity::Update < ActivityPub::Activity
+   def update_account
+     return reject_payload! if @account.uri != object_uri
+ 
+-    ActivityPub::ProcessAccountService.new.call(@object, account: @account, signed_with_known_key: true, request_id: @options[:request_id])
++    ActivityPub::ProcessAccountService.new.call(@object, account: @account, signed_with_known_key: true, request_id: @options[:request_id], parent_json: @json, original_activity: @options[:original_activity])
+   end
+ 
+   def update_status
+@@ -40,7 +40,7 @@ class ActivityPub::Activity::Update < ActivityPub::Activity
+ 
+     return if @status.nil?
+ 
+-    ActivityPub::ProcessStatusUpdateService.new.call(@status, @json, @object, request_id: @options[:request_id], forwardable_json: @options[:forwardable_json])
++    ActivityPub::ProcessStatusUpdateService.new.call(@status, @json, @object, request_id: @options[:request_id], forwardable_json: @options[:forwardable_json], original_activity: @options[:original_activity])
+   end
+ 
+   def update_collection
+diff --git a/app/lib/activitypub/case_transform.rb b/app/lib/activitypub/case_transform.rb
+index b9e1d3a..540925e 100644
+--- a/app/lib/activitypub/case_transform.rb
++++ b/app/lib/activitypub/case_transform.rb
+@@ -9,7 +9,7 @@ module ActivityPub::CaseTransform
+     def camel_lower(value)
+       case value
+       when Array then value.map { |item| camel_lower(item) }
+-      when Hash then value.deep_transform_keys! { |key| camel_lower(key) }
++      when Hash then transform_keys(value)
+       when Symbol then camel_lower(value.to_s).to_sym
+       when String
+         camel_lower_cache[value] ||= if value.start_with?('_misskey') || LanguagesHelper::ISO_639_1_REGIONAL.key?(value.to_sym)
+@@ -20,5 +20,26 @@ module ActivityPub::CaseTransform
+       else value
+       end
+     end
++
++    private
++
++    # Language tags in emoji translations are data, not property names.
++    def transform_keys(value)
++      case value
++      when Array then value.map { |item| transform_keys(item) }
++      when Hash
++        emoji = value[:type] == 'Emoji'
++        value.each_with_object({}) do |(key, item), result|
++          if emoji && key == :source_url
++            result[:sourceUrl] = item
++          elsif emoji && %i(label_map alternate_name_map).include?(key)
++            result[camel_lower(key)] = item
++          else
++            result[camel_lower(key)] = transform_keys(item)
++          end
++        end
++      else value
++      end
++    end
+   end
+ end
+diff --git a/app/lib/activitypub/parser/custom_emoji_parser.rb b/app/lib/activitypub/parser/custom_emoji_parser.rb
+index 724c602..8ac37ba 100644
+--- a/app/lib/activitypub/parser/custom_emoji_parser.rb
++++ b/app/lib/activitypub/parser/custom_emoji_parser.rb
+@@ -3,24 +3,36 @@
+ class ActivityPub::Parser::CustomEmojiParser
+   include JsonLdHelper
+ 
+-  def initialize(json)
++  def initialize(json, context: ActivityPub::Parser::EmojiContext.new, original: nil)
+     @json = json
++    @context = context
++    @original = original
++  end
++
++  def metadata
++    @metadata ||= ActivityPub::Parser::EmojiMetadata.new(@json, @context&.child(@json, 'tag'), original: @original)
++  end
++
++  def valid?
++    shortcode.present? && shortcode.length <= CustomEmoji::MAX_FEDERATED_SHORTCODE_SIZE &&
++      CustomEmoji::SHORTCODE_ONLY_RE.match?(shortcode) && URLValidator.compliant?(image_remote_url)
+   end
+ 
+   def uri
+-    @json['id']
++    @json['id'] if @json['id'].is_a?(String) && !@json['id'].include?("\0")
+   end
+ 
+   def shortcode
+-    @json['name']&.delete(':')
++    @shortcode ||= @json['name'].delete(':') if @json['name'].is_a?(String)
+   end
+ 
+   def image_remote_url
+-    @json.dig('icon', 'url')
++    icon = @json['icon']
++    icon['url'] if icon.is_a?(Hash) && icon['url'].is_a?(String) && !icon['url'].include?("\0")
+   end
+ 
+   def updated_at
+-    @json['updated']&.to_datetime
++    @json['updated'].to_datetime if @json['updated'].is_a?(String)
+   rescue ArgumentError
+     nil
+   end
+diff --git a/app/lib/activitypub/parser/emoji_context.rb b/app/lib/activitypub/parser/emoji_context.rb
+new file mode 100644
+index 0000000..d2da581
+--- /dev/null
++++ b/app/lib/activitypub/parser/emoji_context.rb
+@@ -0,0 +1,59 @@
++# frozen_string_literal: true
++
++# Resolve extension terms without initiating new network requests. JSON-LD's
++# preloaded contexts include ActivityStreams and Mastodon's security contexts.
++class ActivityPub::Parser::EmojiContext
++  TERMS = ContextHelper::EMOJI_METADATA
++  IRIS = TERMS.transform_values { |term| term.is_a?(Hash) ? term.fetch('@id') : term }.freeze
++  BY_IRI = IRIS.except('labelMap', 'alternateNameMap').invert.freeze
++  OFFLINE = ->(*) { raise JSON::LD::JsonLdError::LoadingDocumentFailed }
++
++  def initialize(context = JSON::LD::Context.new(documentLoader: OFFLINE))
++    @context = context
++  end
++
++  def child(json, property = nil)
++    return if json.nil?
++
++    return unless local_context?(json['@context'])
++
++    context = @context
++    scoped = context.find_definition(property)&.context if property
++    context = context.parse(scoped) if scoped
++    context = context.parse(json['@context']) if json.key?('@context')
++    context.equal?(@context) ? self : self.class.new(context)
++  rescue JSON::LD::JsonLdError, ArgumentError, TypeError
++    nil
++  end
++
++  def term(key)
++    return if key.start_with?('@') || %w(creator alternate_name).include?(key)
++
++    iri = @context.expand_iri(key, vocab: true, as_string: true)
++    return if IRIS.key?(key) && iri != IRIS[key]
++
++    property = BY_IRI[iri]
++    return key if %w(labelMap alternateNameMap).include?(key)
++
++    if %w(label alternateName).include?(property) && @context.container(key).include?('@language')
++      "#{property}Map"
++    else
++      property
++    end
++  end
++
++  private
++
++  # Merging a preloaded context can reset the library's documentLoader.
++  # Check scoped declarations too, before passing any of them to the parser.
++  def local_context?(value)
++    case value
++    when nil then true
++    when Array then value.all? { |item| local_context?(item) }
++    when String then JSON::LD::Context::PRELOADED.key?(value.sub(/\Ahttps:/, 'http:'))
++    when Hash
++      !value.key?('@import') && value.values.all? { |term| !term.is_a?(Hash) || local_context?(term['@context']) }
++    else false
++    end
++  end
++end
+diff --git a/app/lib/activitypub/parser/emoji_metadata.rb b/app/lib/activitypub/parser/emoji_metadata.rb
+new file mode 100644
+index 0000000..968de55
+--- /dev/null
++++ b/app/lib/activitypub/parser/emoji_metadata.rb
+@@ -0,0 +1,179 @@
++# frozen_string_literal: true
++
++# An Emoji tag is a complete snapshot of the public extensions. Missing
++# properties clear values. A present but unusable property leaves its value
++# alone. This distinction also applies to each language of the two maps.
++class ActivityPub::Parser::EmojiMetadata
++  LIMIT = 64.kilobytes
++  INVALID = Object.new.freeze
++  TEXT = { display_name: 'label', alt_text: 'alternateName', copyright_notice: 'copyrightNotice', credit_text: 'creditText', usage_info: 'usageInfo' }.freeze
++  LISTS = { keywords: 'keywords', creators: 'creatorNames', related_links: 'relatedLink' }.freeze
++  MAPS = { display_name: 'labelMap', alt_text: 'alternateNameMap' }.freeze
++  EXCLUDED = %w(id type name updated icon @context).freeze
++
++  attr_reader :bytesize, :attributes, :translations
++
++  def initialize(json, context, original: nil)
++    @attributes = {}
++    @translations = {}
++    @bytesize = original&.bytesize
++    return unless context
++    return if oversized?
++
++    @values = {}
++    selected = select_fields(json, context)
++    @bytesize ||= JSON.generate(selected).bytesize
++    return if oversized?
++
++    parse_fields
++    restrict_to_original(original) if original
++  rescue JSON::GeneratorError, JSON::LD::JsonLdError, ArgumentError, TypeError
++    @attributes.clear
++    @translations.clear
++  end
++
++  def oversized?
++    @bytesize.present? && @bytesize > LIMIT
++  end
++
++  def assign_to(emoji)
++    emoji.assign_attributes(attributes)
++    return if translations.empty?
++
++    languages = emoji.translations.map(&:language) | translations.values.flat_map(&:keys)
++    emoji.localizations = languages.index_with do |language|
++      translations.transform_values { |map| map[language] }.reject { |_, value| value.equal?(INVALID) }
++    end
++  end
++
++  private
++
++  def select_fields(json, context)
++    json.except(*EXCLUDED).select do |key, value|
++      property = context.term(key)
++      if property.nil? || property == 'freeText'
++        @values[key] = INVALID if ActivityPub::Parser::EmojiContext::IRIS.key?(key)
++        next false
++      end
++
++      if LISTS.value?(property)
++        (@values[property] ||= []).concat(array(value)) unless @values[property].equal?(INVALID)
++      else
++        @values[property] = @values.fetch(property, value) == value ? value : INVALID
++      end
++      @license_context = context.child(value, key) if property == '_misskey_license' && value.is_a?(Hash)
++      true
++    end
++  end
++
++  def parse_fields
++    TEXT.each { |field, key| @attributes[field] = text(field, @values[key]) }
++    LISTS.each { |field, key| @attributes[field] = list(field, @values[key]) }
++    @attributes[:brightness] = enumeration(@values['brightness'], CustomEmoji.brightnesses)
++    @attributes[:copy_permission] = enumeration(@values['copyPermission'], CustomEmoji.copy_permissions)
++    @attributes[:source_url] = url(@values['sourceUrl'])
++    @attributes[:license_url] = url(@values['license'])
++    @attributes[:license_text] = license_text
++    @attributes[:license_text] = nil if @attributes[:license_url].is_a?(String) && @attributes[:license_text] == @attributes[:license_url]
++    @attributes.delete_if { |_, value| value.equal?(INVALID) }
++
++    MAPS.each do |field, key|
++      map = language_map(field, @values[key])
++      @translations[field] = map if map
++    end
++  end
++
++  def empty_value?(value)
++    value.nil? || (value.is_a?(Array) && value.all?(&:nil?))
++  end
++
++  def text(field, value)
++    return if empty_value?(value)
++    return INVALID unless value.is_a?(String) && !value.include?("\0") && value.length <= CustomEmoji::Metadata::TEXT_LIMITS.fetch(field)
++
++    value.presence
++  end
++
++  def enumeration(value, allowed)
++    return 'unspecified' if empty_value?(value)
++
++    value.is_a?(String) && allowed.key?(value) ? value : INVALID
++  end
++
++  def array(value)
++    value.is_a?(Array) ? value : [value]
++  end
++
++  def url(value)
++    return if empty_value?(value)
++
++    value = value['@id'] if value.is_a?(Hash)
++    return INVALID unless value.is_a?(String) && value.length <= 2048 && !value.include?("\0") && URLValidator.compliant?(value)
++
++    value
++  end
++
++  def list(field, value)
++    items = array(value).compact
++    return if items.empty?
++
++    limit = CustomEmoji::Metadata::LIST_LIMITS.fetch(field)
++    valid = items.filter_map do |item|
++      item = item['@id'] if field == :related_links && item.is_a?(Hash)
++      next unless item.is_a?(String) && !item.include?("\0")
++
++      item = CustomEmoji::Metadata.trim_item(item)
++      next if item.blank? || item.length > limit
++      next if field == :related_links && !URLValidator.compliant?(item)
++
++      item
++    end
++    valid.uniq.presence || INVALID
++  end
++
++  def language_map(field, value)
++    return {} if empty_value?(value)
++    return unless value.is_a?(Hash)
++
++    map = {}
++    value.each do |language, word|
++      tag = CustomEmojiTranslation.normalize_language(language)
++      next if tag.nil?
++
++      map[tag] = map.key?(tag) ? INVALID : text(field, word)
++    end
++    map unless value.any? && map.empty?
++  end
++
++  def license_text
++    license = @values['_misskey_license']
++    return if empty_value?(license) || license == {}
++    return INVALID unless license.is_a?(Hash) && @license_context
++
++    fields = license.select { |key, _| @license_context.term(key) == 'freeText' }
++    return INVALID unless fields.size == 1
++
++    text(:license_text, fields.values.first)
++  end
++
++  # Only the processed object supplies values. The source prevents ambiguous
++  # keys dropped by compaction from becoming deletes, and prevents relative
++  # links expanded against a base IRI from being accepted as absolute URLs.
++  def restrict_to_original(original)
++    @attributes.delete_if do |field, value|
++      if value.is_a?(Array) && original.attributes[field].is_a?(Array)
++        value &= original.attributes[field]
++        @attributes[field] = value
++        value.empty?
++      else
++        !original.attributes.key?(field) || original.attributes[field] != value
++      end
++    end
++
++    @translations.delete_if { |field, _| !original.translations.key?(field) }
++    @translations.each do |field, map|
++      source = original.translations.fetch(field)
++      (map.keys | source.keys).each { |tag| map[tag] = INVALID unless map[tag] == source[tag] }
++    end
++  end
++end
+diff --git a/app/serializers/activitypub/emoji_serializer.rb b/app/serializers/activitypub/emoji_serializer.rb
+index 4dc38f3..0b50c3e 100644
+--- a/app/serializers/activitypub/emoji_serializer.rb
++++ b/app/serializers/activitypub/emoji_serializer.rb
+@@ -7,7 +7,42 @@ class ActivityPub::EmojiSerializer < ActivityPub::Serializer
+ 
+   attributes :id, :type, :name, :updated
+ 
+-  has_one :icon, serializer: ActivityPub::ImageSerializer
++  attribute :display_name, key: :label, if: -> { object.display_name.present? }
++  attribute :alt_text, key: :alternate_name, if: -> { object.alt_text.present? }
++  attribute :label_map, if: -> { label_map.present? }
++  attribute :alternate_name_map, if: -> { alternate_name_map.present? }
++  attribute :keywords, if: -> { object.keywords.present? }
++  attribute :brightness, unless: -> { object.brightness_unspecified? }
++  attribute :creators, key: :creator_names, if: -> { object.creators.present? }
++  attribute :source_url, if: -> { object.source_url.present? }
++  attribute :related_links, key: :related_link, if: -> { object.related_links.present? }
++  attribute :license_url, key: :license, if: -> { object.license_url.present? }
++  attribute :misskey_license, key: :_misskey_license, if: -> { object.license_text.present? }
++  attribute :copyright_notice, if: -> { object.copyright_notice.present? }
++  attribute :credit_text, if: -> { object.credit_text.present? }
++  attribute :usage_info, if: -> { object.usage_info.present? }
++  attribute :copy_permission, unless: -> { object.copy_permission_unspecified? }
++
++  class IconSerializer < ActivityPub::ImageSerializer
++    # The emoji's description is reserved for moderators.
++    def summary?
++      false
++    end
++  end
++
++  has_one :icon, serializer: IconSerializer
++
++  def label_map
++    @label_map ||= object.translations.to_h { |row| [row.language, row.display_name] }.compact
++  end
++
++  def alternate_name_map
++    @alternate_name_map ||= object.translations.to_h { |row| [row.language, row.alt_text] }.compact
++  end
++
++  def misskey_license
++    { free_text: object.license_text }
++  end
+ 
+   def id
+     ActivityPub::TagManager.instance.uri_for(object)
+@@ -22,7 +57,7 @@ class ActivityPub::EmojiSerializer < ActivityPub::Serializer
+   end
+ 
+   def updated
+-    object.updated_at.iso8601
++    object.updated_at.iso8601(6)
+   end
+ 
+   def name
+diff --git a/app/services/activitypub/fetch_remote_emoji_service.rb b/app/services/activitypub/fetch_remote_emoji_service.rb
+new file mode 100644
+index 0000000..17bd8d3
+--- /dev/null
++++ b/app/services/activitypub/fetch_remote_emoji_service.rb
+@@ -0,0 +1,68 @@
++# frozen_string_literal: true
++
++class ActivityPub::FetchRemoteEmojiService < BaseService
++  include JsonLdHelper
++
++  class Error < Mastodon::Error
++    attr_reader :reason
++
++    def initialize(reason)
++      @reason = reason
++      super(reason.to_s)
++    end
++  end
++
++  def self.unavailable_reason(uri)
++    return :missing_source_uri if uri.blank?
++    return :unfetchable_source_uri unless URLValidator.compliant?(uri)
++
++    nil
++  end
++
++  def call(uri)
++    reason = self.class.unavailable_reason(uri)
++    raise Error, reason if reason
++
++    json = fetch_resource_without_id_validation(uri, allow_redirects: false, raise_on_error: :all)
++    raise Error, :invalid_source unless json.is_a?(Hash) && supported_context?(json) && equals_or_includes?(json['type'], 'Emoji')
++
++    parser = ActivityPub::Parser::CustomEmojiParser.new(json)
++    raise Error, :invalid_source unless parser.uri.present? && parser.valid?
++    raise Error, :source_id_mismatch unless parser.uri == uri
++
++    parser
++  rescue Mastodon::UnexpectedResponseError => e
++    case e.response.code
++    when 404, 410 then raise Error, :source_not_found
++    when 401, 403 then raise Error, :source_access_denied
++    else raise Error, :fetch_error
++    end
++  rescue *Mastodon::HTTP_CONNECTION_ERRORS
++    raise Error, :fetch_error
++  rescue Addressable::URI::InvalidURIError, Mastodon::ValidationError
++    raise Error, :invalid_source
++  end
++
++  # Download once, using the same request checks and bounded Paperclip adapter
++  # as Remotable. Callers can open the file independently for each target.
++  def with_image(parser)
++    file = download_image(parser.image_remote_url)
++    yield file.path
++  ensure
++    file&.close!
++  end
++
++  private
++
++  def download_image(url)
++    Request.new(:get, url).perform do |response|
++      raise Error, :fetch_error unless response_successful?(response)
++
++      Paperclip.io_adapters.for(ResponseWithLimit.new(response, CustomEmoji::LIMIT))
++    end
++  rescue *Mastodon::HTTP_CONNECTION_ERRORS
++    raise Error, :fetch_error
++  rescue Addressable::URI::InvalidURIError, Mastodon::ValidationError, Paperclip::Error
++    raise Error, :invalid_source
++  end
++end
+diff --git a/app/services/activitypub/process_account_service.rb b/app/services/activitypub/process_account_service.rb
+index 3f71c4a..82aca1d 100644
+--- a/app/services/activitypub/process_account_service.rb
++++ b/app/services/activitypub/process_account_service.rb
+@@ -19,7 +19,7 @@ class ActivityPub::ProcessAccountService < BaseService
+   class Error < StandardError; end
+ 
+   # It is the caller's responsibility to check that `json` is indeed from the origin matching `json['id']`
+-  def call(json, request_id: nil, only_key: false, signed_with_known_key: false, account: nil, suppress_errors: true)
++  def call(json, request_id: nil, only_key: false, signed_with_known_key: false, account: nil, suppress_errors: true, parent_json: nil, original_activity: nil)
+     raise Error, "Actor #{json['id']} has unsupported URI scheme" if unsupported_uri_scheme?(json['id'])
+     raise Error, "Actor #{json['id']} has no inbox" if json['inbox'].blank?
+     raise Error, "Actor #{json['id']} does not correspond to provided Account (#{account.uri})" if account.present? && account.uri != json['id']
+@@ -75,7 +75,7 @@ class ActivityPub::ProcessAccountService < BaseService
+       end
+ 
+       update_account
+-      process_tags
++      process_tags(parent_json, original_activity)
+ 
+       # NOTE: while this case is unlikely due to the `rename_account!` above,
+       # we do not have a uniqueness constraint on URI, so this still needs to run
+@@ -556,29 +556,10 @@ class ActivityPub::ProcessAccountService < BaseService
+     !@old_protocol.nil? && @old_protocol != @account.protocol
+   end
+ 
+-  def process_tags
+-    return if @json['tag'].blank?
++  def process_tags(parent, original)
++    return if @json['tag'].blank? || skip_download?
+ 
+-    as_array(@json['tag']).each do |tag|
+-      process_emoji tag if equals_or_includes?(tag['type'], 'Emoji')
+-    end
+-  end
+-
+-  def process_emoji(tag)
+-    return if skip_download?
+-    return if tag['name'].blank? || tag['icon'].blank? || tag['icon']['url'].blank?
+-
+-    shortcode = tag['name'].delete(':')
+-    image_url = tag['icon']['url']
+-    uri       = tag['id']
+-    updated   = tag['updated']
+-    emoji     = CustomEmoji.find_by(shortcode: shortcode, domain: @account.domain)
+-
+-    return unless emoji.nil? || image_url != emoji.image_remote_url || (updated && updated >= emoji.updated_at)
+-
+-    emoji ||= CustomEmoji.new(domain: @account.domain, shortcode: shortcode, uri: uri)
+-    emoji.image_remote_url = image_url
+-    emoji.save
++    ActivityPub::ProcessCustomEmojiService.process_tags(@json, @account.domain, parent: parent, original: original)
+   end
+ 
+   def feature_approval_policy
+diff --git a/app/services/activitypub/process_activity_service.rb b/app/services/activitypub/process_activity_service.rb
+index be09532..bf69968 100644
+--- a/app/services/activitypub/process_activity_service.rb
++++ b/app/services/activitypub/process_activity_service.rb
+@@ -29,6 +29,9 @@ class ActivityPub::ProcessActivityService < BaseService
+ 
+       # Unsupported features can be aliased, so re-check after compaction
+       check_jsonld_limits!(@json)
++      # Preserve original key spellings and presence for the emoji size and
++      # deletion rules. Verification and forwarding still use the same inputs.
++      @options[:original_activity] = original_json if !@json.equal?(original_json) && (@json.key?('tag') || (@json['object'].is_a?(Hash) && @json['object'].key?('tag')))
+     rescue Mastodon::InvalidJsonLdError => e
+       Rails.logger.debug { "JSON-LD handling for document from #{value_or_id(@json['actor'])} skipped: #{e.message}" }
+       @json = original_json.without('signature')
+diff --git a/app/services/activitypub/process_custom_emoji_service.rb b/app/services/activitypub/process_custom_emoji_service.rb
+new file mode 100644
+index 0000000..193996f
+--- /dev/null
++++ b/app/services/activitypub/process_custom_emoji_service.rb
+@@ -0,0 +1,97 @@
++# frozen_string_literal: true
++
++class ActivityPub::ProcessCustomEmojiService < BaseService
++  def self.process_tags(document, domain, **)
++    processor = nil
++    Array.wrap(document['tag']).each do |tag|
++      next unless tag.is_a?(Hash) && Array.wrap(tag['type']).include?('Emoji')
++
++      processor ||= new(document, **)
++      processor.call(tag, domain)
++    end
++  end
++
++  # One processor per document, even if several emoji use the same context.
++  def initialize(document, parent: nil, original: nil)
++    super()
++    # Dereferenced objects have their own context.
++    parent = original = nil if parent && !parent['object'].equal?(document)
++
++    @context = document_context(document, parent)
++    return unless original
++
++    source = parent ? original['object'] : original
++    @originals = {}
++    return unless source.is_a?(Hash)
++
++    @original_context = document_context(source, parent && original)
++    @originals = Array.wrap(source['tag']).grep(Hash).group_by { |tag| tag.values_at('id', 'name') }
++  end
++
++  def call(tag, domain)
++    return if domain.blank? || !tag.is_a?(Hash)
++
++    parser = ActivityPub::Parser::CustomEmojiParser.new(tag, context: @context, original: original_metadata(tag))
++    return unless parser.valid?
++
++    lookup = { shortcode: parser.shortcode, domain: domain }
++    emoji = store(lookup, parser)
++    return emoji if emoji
++
++    ActivityPub::FetchRemoteEmojiService.new.with_image(parser) { |path| store(lookup, parser, path) }
++  rescue ActiveRecord::RecordNotUnique
++    CustomEmoji.find_by(lookup)
++  rescue ActivityPub::FetchRemoteEmojiService::Error, ActiveRecord::RecordInvalid, Mastodon::ValidationError, *CustomEmoji::ImageStorage::ERRORS => e
++    Rails.logger.warn "Error storing emoji: #{e.class}"
++    nil
++  end
++
++  private
++
++  def document_context(document, parent)
++    root = ActivityPub::Parser::EmojiContext.new
++    parent ? root.child(parent)&.child(document, 'object') : root.child(document)
++  end
++
++  def original_metadata(tag)
++    return unless @originals
++
++    candidates = @originals[tag.values_at('id', 'name')]
++    if candidates&.one?
++      raw = candidates.first
++      ActivityPub::Parser::EmojiMetadata.new(raw, @original_context&.child(raw, 'tag'))
++    else
++      # There is no unique pre-compaction representation to check.
++      ActivityPub::Parser::EmojiMetadata.new({}, nil)
++    end
++  end
++
++  def stale?(emoji, parser)
++    emoji&.persisted? && parser.updated_at && parser.updated_at < emoji.updated_at
++  end
++
++  def needs_image?(emoji, parser)
++    emoji.image_file_name.blank? || emoji.image_remote_url != parser.image_remote_url
++  end
++
++  def store(lookup, parser, path = nil)
++    # A nil return requests a download outside this transaction. Recheck the
++    # timestamp and URL under the lock when the file is ready.
++    CustomEmoji.transaction(requires_new: true) do
++      emoji = CustomEmoji.lock.find_or_initialize_by(lookup)
++      next emoji if stale?(emoji, parser)
++
++      if needs_image?(emoji, parser)
++        next if path.nil?
++
++        emoji[:image_remote_url] = parser.image_remote_url
++        File.open(path, 'rb') { |file| emoji.image = file }
++      end
++
++      emoji.uri = parser.uri if emoji.new_record?
++      parser.metadata.assign_to(emoji)
++      emoji.save! if emoji.changed_for_autosave?
++      emoji
++    end
++  end
++end
+diff --git a/app/services/activitypub/process_status_update_service.rb b/app/services/activitypub/process_status_update_service.rb
+index 7477b4b..2a340cd 100644
+--- a/app/services/activitypub/process_status_update_service.rb
++++ b/app/services/activitypub/process_status_update_service.rb
+@@ -8,9 +8,10 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+   CRAWL_DELAY = 1.minute
+   PROCESSING_DELAY = (30.seconds)..(10.minutes)
+ 
+-  def call(status, activity_json, object_json, request_id: nil, forwardable_json: nil)
++  def call(status, activity_json, object_json, request_id: nil, forwardable_json: nil, original_activity: nil)
+     raise ArgumentError, 'Status has unsaved changes' if status.changed?
+ 
++    @original_activity         = original_activity
+     @activity_json             = activity_json
+     @forwardable_json          = forwardable_json
+     @json                      = object_json
+@@ -58,6 +59,7 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+         create_edits!
+       end
+ 
++      update_emojis!
+       fetch_and_verify_quote!(@quote, @quote_approval_uri, @status_parser.quote_uri) if @quote.present?
+       download_media_files!
+       queue_poll_notifications!
+@@ -78,6 +80,7 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+       queue_poll_notifications!
+       update_quote_approval!
+       update_counts!
++      update_emojis!
+     end
+ 
+     broadcast_updates! if @status.quote&.state_previously_changed?
+@@ -196,15 +199,12 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+     @raw_tags = []
+     @raw_mentions = []
+     @raw_tagged_objects = []
+-    @raw_emojis = []
+ 
+     as_array(@json['tag']).each do |tag|
+       if equals_or_includes?(tag['type'], 'Hashtag')
+         @raw_tags << tag['name'] if tag['name'].present?
+       elsif equals_or_includes?(tag['type'], 'Mention')
+         @raw_mentions << tag['href'] if tag['href'].present?
+-      elsif equals_or_includes?(tag['type'], 'Emoji')
+-        @raw_emojis << tag
+       elsif equals_or_includes?(tag['type'], 'FeaturedCollection')
+         @raw_tagged_objects << tag if tag['id']
+       end
+@@ -213,7 +213,6 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+     update_tags!
+     update_tagged_objects!
+     update_mentions!
+-    update_emojis!
+     update_quote!
+   end
+ 
+@@ -311,25 +310,9 @@ class ActivityPub::ProcessStatusUpdateService < BaseService
+   end
+ 
+   def update_emojis!
+-    return if skip_download?
++    return if @json['tag'].blank? || skip_download?
+ 
+-    @raw_emojis.each do |raw_emoji|
+-      custom_emoji_parser = ActivityPub::Parser::CustomEmojiParser.new(raw_emoji)
+-
+-      next if custom_emoji_parser.shortcode.blank? || custom_emoji_parser.image_remote_url.blank?
+-
+-      emoji = CustomEmoji.find_by(shortcode: custom_emoji_parser.shortcode, domain: @account.domain)
+-
+-      next unless emoji.nil? || custom_emoji_parser.image_remote_url != emoji.image_remote_url || (custom_emoji_parser.updated_at && custom_emoji_parser.updated_at >= emoji.updated_at)
+-
+-      begin
+-        emoji ||= CustomEmoji.new(domain: @account.domain, shortcode: custom_emoji_parser.shortcode, uri: custom_emoji_parser.uri)
+-        emoji.image_remote_url = custom_emoji_parser.image_remote_url
+-        emoji.save
+-      rescue Seahorse::Client::NetworkingError => e
+-        Rails.logger.warn "Error storing emoji: #{e}"
+-      end
+-    end
++    ActivityPub::ProcessCustomEmojiService.process_tags(@json, @account.domain, parent: @activity_json, original: @original_activity)
+   end
+ 
+   # This method is only concerned with approval and skips other meaningful changes,
+diff --git a/spec/lib/activitypub/linked_data_signature_spec.rb b/spec/lib/activitypub/linked_data_signature_spec.rb
+index a06f237..dedf522 100644
+--- a/spec/lib/activitypub/linked_data_signature_spec.rb
++++ b/spec/lib/activitypub/linked_data_signature_spec.rb
+@@ -38,6 +38,25 @@ RSpec.describe ActivityPub::LinkedDataSignature do
+       end
+     end
+ 
++    context 'when a signed activity contains a typed Misskey license' do
++      let(:raw_json) do
++        terms = { '_misskey_license' => 'https://misskey-hub.net/ns#_misskey_license',
++                  'freeText' => { '@id' => 'https://misskey-hub.net/ns#freeText', '@type' => 'http://schema.org#text' } }
++        super().merge('@context' => [ActivityPub::TagManager::CONTEXT, terms], 'tag' => { '_misskey_license' => { 'freeText' => 'Artist terms' } })
++      end
++      let(:signature) do
++        options = { 'creator' => keyid, 'created' => '2017-09-23T20:21:34Z' }
++        options.merge('type' => 'RsaSignature2017', 'signatureValue' => sign(sender, options, raw_json))
++      end
++
++      it 'preserves the signed RDF dataset and verifies the actor after compaction' do
++        document = compact(signed_json)
++        expect(described_class.new(document).verify_actor!).to eq(sender)
++        document['content'] = 'changed'
++        expect(described_class.new(document).verify_actor!).to be_nil
++      end
++    end
++
+     context 'when signature matches and has an expiration date set in the future' do
+       let(:raw_signature) do
+         {
+diff --git a/spec/requests/emojis_spec.rb b/spec/requests/emojis_spec.rb
+index 644838d..85b7dad 100644
+--- a/spec/requests/emojis_spec.rb
++++ b/spec/requests/emojis_spec.rb
+@@ -3,9 +3,9 @@
+ require 'rails_helper'
+ 
+ RSpec.describe 'Emojis' do
+-  describe 'GET /emojis/:id' do
+-    let(:emoji) { Fabricate(:custom_emoji, shortcode: 'coolcat') }
++  let(:emoji) { Fabricate(:custom_emoji, shortcode: 'coolcat') }
+ 
++  describe 'GET /emojis/:id' do
+     it 'returns http success with correct json' do
+       get "/emojis/#{emoji.id}"
+ 
+@@ -18,4 +18,41 @@ RSpec.describe 'Emojis' do
+         )
+     end
+   end
++
++  describe 'cached ActivityPub responses' do
++    let(:account) { Fabricate(:account, display_name: ':coolcat:') }
++    let(:status) { Fabricate(:status, account: account, text: ':coolcat:') }
++    let(:reader) { Fabricate(:account, domain: 'remote.example') }
++
++    before do
++      emoji.update!(display_name: 'Cat')
++      Fabricate(:status_pin, account: account, status: status)
++    end
++
++    def fetch_emoji(path)
++      get path, headers: { 'ACCEPT' => 'application/activity+json' }, sign_with: reader
++      expect(response).to have_http_status(200)
++      document = response.parsed_body
++      return document if document['type'] == 'Emoji'
++
++      item = document['object'] || document['orderedItems']&.sole || document
++      item.fetch('tag').find { |tag| tag['type'] == 'Emoji' }
++    end
++
++    %i(emoji profile note activity featured).each do |resource|
++      it "serves changes and translation deletions immediately in the #{resource}" do
++        actor = "/users/#{account.username}"
++        note = "#{actor}/statuses/#{status.id}"
++        path = { emoji: "/emojis/#{emoji.id}", profile: actor, note: note, activity: "#{note}/activity",
++                 featured: account_actor_collection_path(id: 'featured', account_username: account.username) }.fetch(resource)
++        expect(fetch_emoji(path)).to include('label' => 'Cat')
++        emoji.update!(display_name: 'Kitten', copy_permission: :deny)
++        expect(fetch_emoji(path)).to include('label' => 'Kitten', 'copyPermission' => 'deny')
++        emoji.update!(localizations: { ko: { display_name: '고양이' } })
++        expect(fetch_emoji(path)).to include('labelMap' => { 'ko' => '고양이' })
++        emoji.update!(localizations: { ko: { display_name: '' } })
++        expect(fetch_emoji(path)).to_not have_key('labelMap')
++      end
++    end
++  end
+ end
+diff --git a/spec/serializers/activitypub/emoji_serializer_spec.rb b/spec/serializers/activitypub/emoji_serializer_spec.rb
+new file mode 100644
+index 0000000..105d457
+--- /dev/null
++++ b/spec/serializers/activitypub/emoji_serializer_spec.rb
+@@ -0,0 +1,97 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::EmojiSerializer do
++  include JsonLdHelper
++
++  let(:tags) { %w(en-GB zh-Hant-TW pt-BR sr-Latn) }
++  let(:emoji) do
++    Fabricate(:custom_emoji, shortcode: 'cat_wave', description: 'SECRET', based_on_uri: 'urn:private:cat',
++                             display_name: 'Cat', alt_text: 'Waving', brightness: :neutral, copy_permission: :conditional,
++                             creators: ['Example, Inc.'], keywords: ['hi'], related_links: ['https://example.org/info'],
++                             license_url: 'https://example.org/license', license_text: 'Credit required', usage_info: '복제 시 출처를 표시해 주세요.',
++                             source_url: 'https://example.org/art', copyright_notice: '© 2026', credit_text: 'Alice',
++                             localizations: tags.index_with { |tag| { display_name: "Cat #{tag}", alt_text: "Wave #{tag}" } })
++  end
++
++  def render_emoji
++    serialized_record_json(emoji, described_class, adapter: ActivityPub::Adapter)
++  end
++
++  it 'preserves the original shape and language map keys at every nesting depth' do
++    simple = render_emoji
++    actor = Fabricate(:account, display_name: ':cat_wave:')
++    status = Fabricate(:status, account: actor, text: ':cat_wave:')
++    note = serialized_record_json(status, ActivityPub::NoteSerializer, adapter: ActivityPub::Adapter)
++    person = serialized_record_json(actor, ActivityPub::ActorSerializer, adapter: ActivityPub::Adapter)
++    expect(person['@context'].last).to include('schema' => 'http://schema.org#')
++
++    [simple, note, person].each do |document|
++      expect(document['@context'].last).to include('toot' => 'http://joinmastodon.org/ns#', 'Emoji' => 'toot:Emoji', **ContextHelper::EMOJI_METADATA)
++      object = document == simple ? document : document['tag'].find { |item| item['type'] == 'Emoji' }
++      expect(object.except('@context')).to eq(simple.except('@context'))
++      expect(object['labelMap'].keys).to match_array(tags)
++      expect(object['alternateNameMap'].keys).to match_array(tags)
++      expect(object['icon']).to_not have_key('summary')
++      expect(object.keys & %w(width height thumbhash thumbHash description basedOnUri createdById updatedById creator)).to be_empty
++      expect(document.to_json).to_not include('SECRET')
++      expect(document.to_json).to_not include('urn:private:cat')
++    end
++  end
++
++  it 'expands the specified text, language, set and URL IRIs without loading a vocabulary' do
++    json = render_emoji
++    expect(json).to include('name' => ':cat_wave:', 'label' => 'Cat', 'alternateName' => 'Waving', 'brightness' => 'neutral',
++                            'creatorNames' => ['Example, Inc.'], 'copyPermission' => 'conditional', '_misskey_license' => { 'freeText' => 'Credit required' })
++    expanded = JSON::LD::API.expand(json, documentLoader: ->(url, *) { raise "Unexpected context: #{url}" }).first
++    expect(expanded['https://www.w3.org/ns/activitystreams#name']).to eq([{ '@value' => ':cat_wave:' }])
++    expect(expanded['http://www.w3.org/2000/01/rdf-schema#label'].pluck('@value')).to match_array(['Cat'] + json['labelMap'].values)
++    expect(expanded['http://schema.org/alternateName'].pluck('@value')).to match_array(['Waving'] + json['alternateNameMap'].values)
++    expect(expanded['http://purl.org/dc/terms/source']).to eq([{ '@id' => emoji.source_url }])
++    expect(expanded['http://schema.org/license']).to eq([{ '@id' => emoji.license_url }])
++    expect(expanded['http://schema.org/relatedLink']).to eq([{ '@id' => emoji.related_links.first }])
++    expect(expanded['https://ns.uri.life/#brightness']).to eq([{ '@value' => 'neutral' }])
++    expect(expanded.keys).to include(*%w(keywords copyrightNotice creditText usageInfo).map { |key| "http://schema.org/#{key}" })
++    %w(keywords creatorNames relatedLink).each { |key| expect(json['@context'].last[key]['@container']).to eq('@set') }
++  end
++
++  it 'round trips both license fields independently from usage and copying policy' do
++    %w(conditional unspecified allow deny).zip([true, false, true, false], [true, true, false, false]).each do |policy, url, text|
++      emoji.update!(copy_permission: policy, license_url: url ? 'https://art.example/license' : nil, license_text: text ? 'Free text' : nil)
++      json = render_emoji
++      expect(json.key?('license')).to eq(url)
++      expect(json.key?('_misskey_license')).to eq(text)
++      expect(json.key?('copyPermission')).to eq(policy != 'unspecified')
++      remote = CustomEmoji.new
++      ActivityPub::Parser::CustomEmojiParser.new(compact(json)).metadata.assign_to(remote)
++      expect(remote).to have_attributes(license_url: emoji.license_url, license_text: emoji.license_text, copy_permission: policy, usage_info: '복제 시 출처를 표시해 주세요.')
++      expect(remote.localizations).to eq(emoji.localizations)
++    end
++  end
++
++  it 'omits unspecified values independently and leaves a denied emoji usable' do
++    emoji.update!(alt_text: nil, brightness: :unspecified, license_url: nil, copy_permission: :unspecified)
++    json = render_emoji
++    expect(json.keys & %w(alternateName brightness license copyPermission)).to be_empty
++    expect(json.keys).to include('label', 'labelMap', 'alternateNameMap', '_misskey_license')
++    emoji.update!(license_text: nil, copy_permission: :deny, creators: ['Example, Inc.', 'Bob'])
++    expect(render_emoji).to include('copyPermission' => 'deny', 'creatorNames' => ['Example, Inc.', 'Bob'])
++    expect(render_emoji).to_not have_key('_misskey_license')
++    empty = serialized_record_json(Fabricate(:custom_emoji), described_class, adapter: ActivityPub::Adapter)
++    expect(empty.keys).to contain_exactly('@context', 'id', 'type', 'name', 'updated', 'icon')
++  end
++
++  it 'keeps license text when changing only the copy policy' do
++    %w(conditional unspecified allow deny).each do |policy|
++      emoji.update!(copy_permission: policy)
++      json = render_emoji
++      expect(json.fetch('_misskey_license')).to eq('freeText' => 'Credit required')
++      expect(json.fetch('copyPermission', 'unspecified')).to eq(policy)
++      expect(json).to_not have_key('copyPermission') if policy == 'unspecified'
++      remote = CustomEmoji.new
++      ActivityPub::Parser::CustomEmojiParser.new(compact(json)).metadata.assign_to(remote)
++      expect(remote).to have_attributes(license_text: 'Credit required', copy_permission: policy)
++    end
++  end
++end
+diff --git a/spec/services/activitypub/fetch_remote_emoji_service_spec.rb b/spec/services/activitypub/fetch_remote_emoji_service_spec.rb
+new file mode 100644
+index 0000000..275c2d3
+--- /dev/null
++++ b/spec/services/activitypub/fetch_remote_emoji_service_spec.rb
+@@ -0,0 +1,53 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::FetchRemoteEmojiService do
++  let(:uri) { 'https://example.test/emojis/1' }
++  let(:image) { 'https://example.test/original.png' }
++  let(:document) do
++    { '@context' => [ActivityPub::TagManager::CONTEXT, ContextHelper::CONTEXT_EXTENSION_MAP.fetch(:emoji)], 'type' => 'Emoji',
++      'id' => uri, 'name' => ':renamed:', 'icon' => { 'url' => image }, 'label' => 'New', 'sourceUrl' => 'https://art.test/1' }
++  end
++
++  def stub_source(data)
++    stub_request(:get, uri).to_return(body: JSON.generate(data), headers: { 'Content-Type' => 'application/activity+json' })
++  end
++
++  it 'uses a verified source ID and one bounded image download, never the artwork link' do
++    stub_source(document)
++    stub_request(:get, image).to_return(body: attachment_fixture('emojo.png'))
++    service = described_class.new
++    parser = service.call(uri)
++    expect(parser.shortcode).to eq('renamed')
++    expect(parser.metadata.attributes).to include(display_name: 'New', source_url: 'https://art.test/1')
++    saved_path = nil
++    service.with_image(parser) do |path|
++      saved_path = path
++      expect(File.binread(path)).to eq(file_fixture('emojo.png').binread)
++    end
++    expect(File.exist?(saved_path)).to be(false)
++    expect(a_request(:get, uri)).to have_been_made.once
++    expect(a_request(:get, image)).to have_been_made.once
++  end
++
++  it 'distinguishes absent, non-HTTP, invalid and mismatched origins' do
++    expect { described_class.new.call(nil) }.to raise_error(described_class::Error, 'missing_source_uri')
++    expect { described_class.new.call('urn:example:emoji') }.to raise_error(described_class::Error, 'unfetchable_source_uri')
++    stub_source(document.except('icon'))
++    expect { described_class.new.call(uri) }.to raise_error(described_class::Error, 'invalid_source')
++    stub_source(document.merge('id' => 'https://example.test/emojis/2'))
++    expect { described_class.new.call(uri) }.to raise_error(described_class::Error, 'source_id_mismatch')
++    stub_request(:get, uri).to_return(status: 302, headers: { 'Location' => 'https://other.test/' })
++    expect { described_class.new.call(uri) }.to raise_error(described_class::Error, 'fetch_error')
++  end
++
++  it 'checks upstream statuses and distinguishes temporary failures' do
++    { 401 => 'source_access_denied', 403 => 'source_access_denied', 404 => 'source_not_found', 410 => 'source_not_found', 503 => 'fetch_error' }.each do |status, reason|
++      stub_request(:get, uri).to_return(status: status)
++      expect { described_class.new.call(uri) }.to raise_error(described_class::Error, reason)
++    end
++    stub_request(:get, uri).to_timeout
++    expect { described_class.new.call(uri) }.to raise_error(described_class::Error, 'fetch_error')
++  end
++end
+diff --git a/spec/services/activitypub/process_activity_service_emoji_delivery_spec.rb b/spec/services/activitypub/process_activity_service_emoji_delivery_spec.rb
+new file mode 100644
+index 0000000..47803b4
+--- /dev/null
++++ b/spec/services/activitypub/process_activity_service_emoji_delivery_spec.rb
+@@ -0,0 +1,78 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::ProcessActivityService, :emoji_delivery do
++  let(:sender) { Fabricate(:remote_account, domain: 'example.com', username: 'alice', uri: 'https://example.com/actor') }
++  let(:terms) { [ActivityPub::TagManager::CONTEXT, ContextHelper::CONTEXT_EXTENSION_MAP.fetch(:emoji)] }
++  let(:tag) do
++    { 'id' => 'https://example.com/emoji/1', 'type' => 'Emoji', 'name' => ':cat:', 'icon' => { 'type' => 'Image', 'url' => 'https://example.com/cat.png' },
++      'keywords' => ['hello'], 'label' => 'Cat', 'sensitive' => true }
++  end
++
++  def deliver(type, object, signature: nil)
++    activity = { '@context' => terms, 'id' => "https://example.com/#{SecureRandom.hex(4)}", 'type' => type, 'object' => object, 'actor' => sender.uri }
++    activity['signature'] = signature if signature
++    ActivityPub::ProcessActivityService.new.call(JSON.generate(activity), sender)
++  end
++
++  before do
++    stub_request(:get, 'https://example.com/cat.png').to_return(body: attachment_fixture('emojo.png'))
++  end
++
++  it 'inherits the enclosing Create, Update and Person context and respects a local override' do
++    note = { 'id' => 'https://example.com/note', 'type' => 'Note', 'content' => 'Hi :cat:', 'tag' => [tag],
++             'attributedTo' => sender.uri, 'to' => ['https://www.w3.org/ns/activitystreams#Public'] }
++    deliver('Create', note)
++    status = sender.statuses.sole
++    expect(status).to_not be_sensitive
++    emoji = CustomEmoji.remote.find_by!(shortcode: 'cat')
++    expect(emoji).to have_attributes(display_name: 'Cat', keywords: ['hello'])
++    deliver('Update', note.merge('tag' => [tag.merge('label' => 'Implicit')]))
++    expect(emoji.reload.display_name).to eq('Implicit')
++    edited = tag.merge('label' => 'Edited', 'keywords' => [])
++    deliver('Update', note.merge('@context' => { 'keywords' => nil }, 'content' => 'Edit :cat:', 'updated' => Time.current.iso8601, 'tag' => [edited]))
++    expect(emoji.reload).to have_attributes(display_name: 'Edited', keywords: ['hello'])
++    person = { 'id' => sender.uri, 'type' => 'Person', 'inbox' => sender.inbox_url, 'preferredUsername' => sender.username,
++               'name' => 'Alice :cat:', 'tag' => [tag.merge('label' => 'Profile')] }
++    deliver('Update', person)
++    expect(emoji.reload).to have_attributes(display_name: 'Profile', keywords: ['hello'])
++    expect(a_request(:get, 'https://example.com/cat.png')).to have_been_made.once
++  end
++
++  [true, false].each do |sensitive|
++    it "keeps the post sensitive flag at #{sensitive} and its attachment intact with either emoji flag" do
++      media = { 'type' => 'Document', 'url' => 'https://example.com/media.png', 'mediaType' => 'image/png', 'name' => 'A picture' }
++      stub_request(:get, media.fetch('url')).to_return(body: attachment_fixture('emojo.png'), headers: { 'Content-Type' => 'image/png' })
++      [tag.except('sensitive'), tag].each_with_index do |item, index|
++        deliver('Create', { 'id' => "https://example.com/note/#{index}", 'type' => 'Note', 'content' => "Hi #{index} :cat:", 'tag' => [item],
++                            'attributedTo' => sender.uri, 'sensitive' => sensitive, 'attachment' => [media] })
++      end
++      expect(sender.statuses.size).to eq(2)
++      sender.statuses.each do |status|
++        expect(status.sensitive?).to be(sensitive)
++        expect(status.emojis.sole.display_name).to eq('Cat')
++        expect(status.media_attachments.sole).to have_attributes(remote_url: media['url'], description: 'A picture')
++      end
++    end
++  end
++
++  it 'keeps raw keys only as guards when the activity follows the actual LD compaction path' do
++    cached = Fabricate(:custom_emoji, domain: sender.domain, shortcode: 'cat', keywords: ['old'])
++    note = { 'id' => 'https://example.com/note', 'type' => 'Note', 'attributedTo' => sender.uri, 'content' => 'Hi :cat:',
++             'tag' => [tag.merge('@context' => { 'keywords' => nil }, 'keywords' => [])] }
++    deliver('Create', note, signature: { 'type' => 'RsaSignature2017' })
++    expect(cached.reload).to have_attributes(display_name: 'Cat', keywords: ['old'])
++  end
++
++  it 'limits extensions per emoji without discarding the post, either image or the second metadata update' do
++    first = Fabricate(:custom_emoji, domain: sender.domain, shortcode: 'cat', display_name: 'Keep', localizations: { en: { display_name: 'Keep' } })
++    second = Fabricate(:custom_emoji, domain: sender.domain, shortcode: 'dog', localizations: { en: { display_name: 'Old' } })
++    other = tag.merge('id' => 'https://example.com/emoji/2', 'name' => ':dog:', 'label' => 'Dog')
++    deliver('Create', { 'id' => 'https://example.com/note', 'type' => 'Note', 'content' => ':cat: :dog:', 'attributedTo' => sender.uri,
++                        'tag' => [tag.merge('keywords' => ['x' * 128] * 501), other] })
++    expect(sender.statuses.sole.emojis.map(&:id)).to contain_exactly(first.id, second.id)
++    expect(first.reload).to have_attributes(display_name: 'Keep', localizations: { 'en' => { 'display_name' => 'Keep' } }, image_remote_url: tag['icon']['url'])
++    expect(second.reload).to have_attributes(display_name: 'Dog', localizations: {}, image_remote_url: tag['icon']['url'])
++  end
++end
+diff --git a/spec/services/activitypub/process_custom_emoji_service_spec.rb b/spec/services/activitypub/process_custom_emoji_service_spec.rb
+new file mode 100644
+index 0000000..c98c691
+--- /dev/null
++++ b/spec/services/activitypub/process_custom_emoji_service_spec.rb
+@@ -0,0 +1,322 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::ProcessCustomEmojiService do
++  include JsonLdHelper
++
++  let(:domain) { 'remote.example' }
++  let(:url) { "https://#{domain}/cat.png" }
++  let(:uri) { "https://#{domain}/emojis/1" }
++  let(:context) { [ActivityPub::TagManager::CONTEXT, ContextHelper::CONTEXT_EXTENSION_MAP.fetch(:emoji)] }
++  let(:tag) do
++    { 'type' => 'Emoji', 'id' => uri, 'name' => ':cat:', 'icon' => { 'type' => 'Image', 'url' => url, 'width' => 4, 'height' => 5 } }
++  end
++  let(:emoji) do
++    Fabricate(:custom_emoji, domain: domain, shortcode: 'cat', uri: uri).tap { |e| e.update_column(:image_remote_url, url) }
++  end
++
++  def receive_tag(fields, declarations: context, compacted: false)
++    original = { '@context' => declarations, 'type' => 'Note', 'tag' => [tag.merge(fields)] }
++    document = compacted ? compact(original) : original
++    item = as_array(document['tag']).first
++    described_class.new(document, original: compacted ? original : nil).call(item, domain)
++  end
++
++  it 'accepts a newer edit in the same second using the time the sender actually publishes' do
++    second = Time.current.change(usec: 0)
++    emoji.update_column(:updated_at, second + 0.2.seconds)
++    source = Fabricate(:custom_emoji, shortcode: 'cat', updated_at: second + 0.8.seconds)
++    time = ActivityPub::EmojiSerializer.new(source).updated
++    expect(Time.iso8601(time)).to eq(source.reload.updated_at)
++    receive_tag({ 'label' => 'Quick correction', 'updated' => time })
++    expect(emoji.reload.display_name).to eq('Quick correction')
++  end
++
++  it 'imports only the public fields, ignores sensitive and measurements, then changes only the remote record', :attachment_processing do
++    stub_request(:get, url).to_return(body: attachment_fixture('emojo.png'))
++    updated = receive_tag({ 'label' => 'Hello', 'brightness' => 'dark', 'license' => 'https://art.test/terms',
++                            'sensitive' => true, 'description' => 'PRIVATE', 'isBasedOn' => 'https://source.test/old',
++                            'labelMap' => { 'ko' => '인사' }, 'copyrightNotice' => 'A' })
++    expect(updated).to have_attributes(uri: uri, width: 128, height: 125, description: nil, brightness: 'dark', image_remote_url: url)
++    expect(REST::CustomEmojiSerializer.new(updated).as_json).to include(width: 128, height: 125)
++    local = updated.copy!
++    expect(local).to have_attributes(based_on_uri: uri, copyright_notice: 'A', localizations: { 'ko' => { 'display_name' => '인사' } })
++    other = Fabricate(:custom_emoji, domain: 'another.example', shortcode: 'cat', brightness: 'light', copyright_notice: 'B', localizations: { ko: { display_name: '나비' } })
++    path = updated.image.path
++    receive_tag({ 'label' => 'Hello', 'brightness' => 'dark', 'license' => 'https://art.test/new', 'copyrightNotice' => 'C', 'labelMap' => { 'ko' => '인사' } })
++    expect(updated.reload).to have_attributes(copyright_notice: 'C', width: 128, height: 125, license_url: 'https://art.test/new')
++    expect(updated.image.path).to eq(path)
++    expect(CustomEmoji.from_text(':cat:', other.domain).first).to have_attributes(brightness: 'light', copyright_notice: 'B', localizations: { 'ko' => { 'display_name' => '나비' } })
++    expect(CustomEmoji.from_text(':cat:', domain).first.brightness).to eq('dark')
++    expect(a_request(:get, url)).to have_been_made.once
++    stub_request(:get, "#{url}?v=2").to_return(body: attachment_fixture('600x400.png'))
++    receive_tag({ 'id' => "#{uri}0", 'icon' => { 'url' => "#{url}?v=2" }, 'label' => 'Renamed' })
++    expect(updated.reload).to have_attributes(uri: uri, display_name: 'Renamed', width: 600, height: 400)
++    expect(local.reload).to have_attributes(based_on_uri: uri, license_url: 'https://art.test/terms', width: 128, height: 125)
++  end
++
++  it 'checks timestamps before downloading but accepts equal timestamps and preserves local state' do
++    emoji.update!(disabled: true, display_name: 'old', brightness: 'dark', localizations: { en: { display_name: 'Hello' } })
++    image = emoji.image.path
++    old_time = emoji.updated_at
++    changed = { 'icon' => { 'url' => "#{url}?v=2" }, 'brightness' => nil }
++    receive_tag(changed.merge('updated' => (old_time - 1.second).iso8601(6)))
++    expect(emoji.reload).to have_attributes(image_remote_url: url, brightness: 'dark', display_name: 'old')
++    receive_tag({ 'updated' => old_time.iso8601(6), 'creditText' => 'new' })
++    expect(emoji.reload).to have_attributes(credit_text: 'new', disabled: true, display_name: nil, localizations: {}, width: 128, height: 125)
++    expect(emoji.image.path).to eq(image)
++    emoji.update!(brightness: 'dark')
++    stub_request(:get, "#{url}?v=2").to_return(body: attachment_fixture('600x400.png'))
++    receive_tag(changed.merge('updated' => 1.day.from_now.iso8601))
++    expect(emoji.reload).to have_attributes(disabled: true, brightness: 'unspecified', image_remote_url: "#{url}?v=2", width: 600)
++    expect(Admin::ActionLog.where(target: emoji)).to be_empty
++  end
++
++  it 'uses one locked read for cached media and skips only unusable language keys' do
++    emoji
++    long = "x-#{Array.new(490) { SecureRandom.hex(4) }.join('-')}"
++    selects = []
++    capture = ->(*args) { selects << args.last[:sql] if args.last[:sql].include?('SELECT "custom_emojis".* FROM "custom_emojis"') }
++    ActiveSupport::Notifications.subscribed(capture, 'sql.active_record') do
++      receive_tag({ 'labelMap' => { 'en-us/' => 'bad', long => 'large', 'ko' => '인사' }, 'creatorNames' => ['　A　', 'A'] })
++    end
++    expect(selects.size).to eq(1)
++    expect(emoji.reload).to have_attributes(localizations: { 'ko' => { 'display_name' => '인사' } }, creators: ['A'])
++  end
++
++  it 'leaves a cache intact after a failed fetch and ignores an invalid tag' do
++    emoji.update!(display_name: 'old')
++    stub_request(:get, "#{url}?v=2").to_return(status: 404)
++    expect(receive_tag({ 'icon' => { 'url' => "#{url}?v=2" }, 'label' => 'new' })).to be_nil
++    expect(receive_tag({ 'name' => [42] })).to be_nil
++    expect(receive_tag({ 'icon' => 'image' })).to be_nil
++    expect(emoji.reload).to have_attributes(image_remote_url: url, display_name: 'old')
++    expect(emoji.image).to be_exists
++  end
++
++  it 'treats default texts and translations independently, with language and field granularity' do
++    emoji.update!(alt_text: 'Old', display_name: 'old', localizations: { en: { display_name: 'Cat' }, ko: { display_name: '이름', alt_text: '대체' } })
++    receive_tag({ 'label' => 'New', 'alternateName' => [], 'labelMap' => { 'ko' => '고양이' }, 'alternateNameMap' => {} })
++    expect(emoji.reload).to have_attributes(display_name: 'New', alt_text: nil, localizations: { 'ko' => { 'display_name' => '고양이' } })
++    receive_tag({ 'label' => 'X' * 101, 'alternateName' => 'Alt', 'labelMap' => { 'ko' => 7 }, 'alternateNameMap' => { 'en-gb' => 'British', 'wrong_tag' => 'No' } })
++    expect(emoji.reload).to have_attributes(display_name: 'New', alt_text: 'Alt', localizations: { 'ko' => { 'display_name' => '고양이' }, 'en-GB' => { 'alt_text' => 'British' } })
++    receive_tag({ 'alternate_name' => 'ignored', 'labelMap' => {} })
++    expect(emoji.reload).to have_attributes(display_name: nil, alt_text: nil, localizations: {})
++  end
++
++  it 'keeps invalid metadata independent from valid changes and actual omissions' do
++    emoji.update!(brightness: :dark, copy_permission: :deny, alt_text: 'Old', license_url: 'https://old.test/', license_text: 'Keep')
++    receive_tag({ 'label' => 'New', 'brightness' => 'unknown', 'license' => 'MIT', '_misskey_license' => { 'freeText' => 'New terms' } })
++    expect(emoji.reload).to have_attributes(brightness: 'dark', display_name: 'New', alt_text: nil, license_url: 'https://old.test/', license_text: 'New terms', copy_permission: 'unspecified')
++    receive_tag({ 'license' => 'CC BY 4.0', 'creator' => 'ignored' })
++    expect(emoji.reload).to have_attributes(license_url: 'https://old.test/', license_text: nil, creators: nil)
++    receive_tag({ 'license' => 'https://artist.example.org/terms', '_misskey_license' => { 'freeText' => 'https://artist.example.org/terms' } })
++    expect(emoji.reload).to have_attributes(license_url: 'https://artist.example.org/terms', license_text: nil)
++    expect(serialized_record_json(emoji, ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter)).to_not have_key('_misskey_license')
++  end
++
++  it 'resets each enum for omitted, null or explicit unspecified values' do
++    [{}, { 'brightness' => nil, 'copyPermission' => nil }, { 'brightness' => 'unspecified', 'copyPermission' => 'unspecified' }].each do |fields|
++      emoji.update!(brightness: :dark, copy_permission: :deny)
++      receive_tag(fields)
++      expect(emoji.reload.attributes_before_type_cast.values_at('brightness', 'copy_permission')).to eq([0, 0])
++      expect(REST::CustomEmojiSerializer.new(emoji).as_json).to include(brightness: 'unspecified', copy_permission: 'unspecified')
++      expect(serialized_record_json(emoji, ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter).keys & %w(brightness copyPermission)).to be_empty
++    end
++  end
++
++  it 'resolves prefixes and rejects all seven schema hash IRIs without disturbing other fields' do
++    fields = { 'alternateName' => 'Cat', 'keywords' => ['cat'], 'license' => 'https://a.test/license', 'copyrightNotice' => 'Owner',
++               'creditText' => 'Alice', 'usageInfo' => 'Credit', 'relatedLink' => ['https://example.org/info'] }
++    emoji
++    receive_tag(fields)
++    original = emoji.reload.attributes.slice('alt_text', 'keywords', 'license_url', 'copyright_notice', 'credit_text', 'usage_info', 'related_links')
++    expect(original.values).to match_array(fields.values)
++    declarations = fields.keys.index_with { |key| "schema:#{key}" }.merge('schema' => 'http://schema.org#')
++    receive_tag(fields.transform_values { nil }.merge('@context' => declarations, 'label' => 'New'))
++    expect(emoji.reload.attributes.slice(*original.keys)).to eq(original)
++    expect(emoji.display_name).to eq('New')
++    receive_tag({ '@context' => { 's' => 'http://schema.org/', 'k' => 's:keywords' }, 'k' => 'prefix' })
++    expect(emoji.reload.keywords).to eq(['prefix'])
++  end
++
++  it 'accepts singletons and sets without treating commas as delimiters or matching names to links' do
++    emoji
++    receive_tag({ 'creatorNames' => 'Alice, Bob', 'creator' => 'wrong', 'keywords' => 'cat, dog', 'relatedLink' => 'https://example.org/a,b' })
++    expect(emoji.reload).to have_attributes(creators: ['Alice, Bob'], keywords: ['cat, dog'], related_links: ['https://example.org/a,b'])
++    json = serialized_record_json(emoji, ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter)
++    expect(json).to include('creatorNames' => ['Alice, Bob'], 'keywords' => ['cat, dog'], 'relatedLink' => ['https://example.org/a,b'])
++    receive_tag(json.slice('creatorNames', 'keywords', 'relatedLink'))
++    expect(emoji.reload).to have_attributes(creators: ['Alice, Bob'], keywords: ['cat, dog'], related_links: ['https://example.org/a,b'])
++    receive_tag({ 'creatorNames' => ['Bob', 'Alice'], 'relatedLink' => [nil, 'https://a.test/'], 'keywords' => ['dog', 'cat'] })
++    expect(emoji.reload).to have_attributes(creators: %w(Bob Alice), related_links: ['https://a.test/'], keywords: %w(dog cat))
++  end
++
++  shared_examples 'extension handling' do
++    def deliver(fields, declarations: context)
++      receive_tag(fields, declarations: declarations, compacted: compact_first)
++    end
++
++    it 'distinguishes a valid empty list from a missing or overridden term' do
++      emoji.update!(keywords: ['old'], display_name: 'Cat')
++      [nil, 'http://schema.org#keywords'].each do |declaration|
++        deliver({ '@context' => { 'keywords' => declaration }, 'keywords' => [], 'label' => 'new' })
++        expect(emoji.reload).to have_attributes(keywords: ['old'], display_name: 'new')
++      end
++      deliver({ 'keywords' => [], 'label' => 'changed' }, declarations: [context.first, context.last.except('keywords')])
++      expect(emoji.reload).to have_attributes(keywords: ['old'], display_name: 'changed')
++      deliver({ '@context' => { 'label' => nil }, 'keywords' => ['cat'], 'label' => nil })
++      expect(emoji.reload).to have_attributes(keywords: ['cat'], display_name: 'changed')
++      deliver({ 'label' => nil, 'keywords' => [42] })
++      expect(emoji.reload).to have_attributes(keywords: ['cat'], display_name: nil)
++      [{}, { 'keywords' => nil }, { 'keywords' => [] }, { 'keywords' => [nil] }].each do |fields|
++        emoji.update!(keywords: ['old'])
++        deliver(fields)
++        expect(emoji.reload.keywords).to be_nil
++      end
++    end
++
++    it 'does not accept an absent or mistyped nested freeText in a nonempty object as deletion' do
++      url = 'https://b.test/'
++      cases = [
++        [nil, nil, nil],
++        [{ 'freeText' => nil }, nil, nil],
++        [{}, url, nil],
++        [{ 'freeText' => 123 }, url, 'old'],
++        [{ 'other' => 'x' }, url, 'old'],
++        [{ '@context' => { 'freeText' => nil }, 'freeText' => nil }, nil, 'old'],
++      ]
++      cases.each do |license, link, expected|
++        emoji.update!(license_url: 'https://a.test/', license_text: 'old', keywords: ['hello'])
++        fields = { 'keywords' => [], '_misskey_license' => license }
++        fields['license'] = link if link
++        deliver(fields)
++        expect(emoji.reload).to have_attributes(license_url: link, keywords: nil, license_text: expected)
++      end
++    end
++
++    it 'keeps absolute URLs exactly, validates related links independently, and never fetches them' do
++      emoji
++      source = 'https://a.test/A%2Fb/?q=X#top'
++      license = 'https://artist.example.org/license'
++      fields = { 'sourceUrl' => source, 'license' => license, 'relatedLink' => [source, '../local', 'http://example.org/a'], 'creatorNames' => ['A'] }
++      plain = context.last.merge('sourceUrl' => context.last.dig('sourceUrl', '@id'), 'license' => 'http://schema.org/license', 'relatedLink' => 'http://schema.org/relatedLink')
++      [context.last, plain].each do |terms|
++        emoji.update!(source_url: nil, license_url: nil, related_links: nil)
++        deliver(fields, declarations: [context.first, terms])
++        expect(emoji.reload).to have_attributes(source_url: source, license_url: license, related_links: [source, 'http://example.org/a'], creators: ['A'])
++        objects = { 'sourceUrl' => { '@id' => source }, 'license' => { '@id' => license }, 'relatedLink' => { '@id' => source } }
++        deliver(objects, declarations: [context.first, terms])
++        expect(emoji.reload).to have_attributes(source_url: source, license_url: license, related_links: [source])
++      end
++      deliver({ '@context' => { '@base' => 'https://example.net/emoji/' }, 'sourceUrl' => '../art', 'license' => 'MIT',
++                'relatedLink' => [source, { '@id' => source }, { '@id' => '../b' }, { '@id' => 'https://example.org/c' }] })
++      expect(emoji.reload).to have_attributes(source_url: source, license_url: license, related_links: [source, 'https://example.org/c'])
++    end
++
++    it 'checks the original wire size before alias changes, whitespace cleanup or deduplication' do
++      items = Array.new(500) { |i| i.to_s.ljust(128, 'a') } << "#{'b' * 18}&"
++      emoji.update!(keywords: ['old'])
++      deliver({ 'http://schema.org/keywords' => items })
++      expect(emoji.reload.keywords).to eq(['old'])
++      deliver({ 'keywords' => items, 'unsupported' => 'a' * 100_000 })
++      expect(emoji.reload.keywords).to eq(items)
++      emoji.update!(keywords: ['old'])
++      deliver({ '@context' => { 'k' => 'http://schema.org/keywords' }, 'k' => items })
++      expect(emoji.reload.keywords).to eq(items)
++      deliver({ 'keywords' => [' a ' * 42] * 512, 'label' => 'ignore' })
++      expect(emoji.reload).to have_attributes(keywords: items, display_name: nil)
++    end
++
++    it 'accepts a typed Misskey freeText only when the original value is a string or empty' do
++      terms = context.last.merge('misskey' => 'https://misskey-hub.net/ns#', 'schema' => 'http://schema.org#',
++                                 '_misskey_license' => 'misskey:_misskey_license', 'freeText' => { '@id' => 'misskey:freeText', '@type' => 'schema:text' })
++      [['Some terms', 'Some terms'], [123, 'old'], [{ '@value' => 'not a string' }, 'old'], [nil, nil]].each do |value, expected|
++        emoji.update!(license_text: 'old')
++        deliver({ '_misskey_license' => { 'freeText' => value } }, declarations: [context.first, terms])
++        expect(emoji.reload.license_text).to eq(expected)
++      end
++    end
++
++    it 'replaces the name and alt text maps independently and prunes empty rows' do
++      [{}, { 'alternateNameMap' => {} }].each do |fields|
++        emoji.update!(localizations: { 'ko' => { 'display_name' => 'Old', 'alt_text' => 'Alt' }, 'en' => { 'display_name' => 'Cat' } })
++        deliver(fields.merge('labelMap' => { 'ko' => '고양이' }))
++        expect(emoji.reload.localizations).to eq('ko' => { 'display_name' => '고양이' })
++        expect(emoji.translations.sole.language).to eq('ko')
++      end
++    end
++
++    it 'keeps the URL when a license name arrives alongside new Misskey terms' do
++      emoji.update!(license_text: 'old', license_url: 'https://example.com/')
++      deliver({ 'license' => 'CC BY 4.0', '_misskey_license' => { 'freeText' => 'New terms' } })
++      expect(emoji.reload).to have_attributes(license_url: 'https://example.com/', license_text: 'New terms')
++    end
++  end
++
++  context 'with JSON-LD compaction' do
++    let(:compact_first) { true }
++
++    it_behaves_like 'extension handling'
++  end
++
++  context 'without compaction' do
++    let(:compact_first) { false }
++
++    it_behaves_like 'extension handling'
++  end
++
++  it 'avoids network access for unrecognized contexts and never fills in a relative IRI' do
++    emoji.update!(display_name: 'old')
++    url = 'https://unknown.test/context'
++    [url, { '@import' => url }, { 'label' => { '@id' => 'http://www.w3.org/2000/01/rdf-schema#label', '@context' => url } }].each do |local|
++      receive_tag({ '@context' => local, 'label' => 'should not replace' })
++      expect(emoji.reload.display_name).to eq('old')
++    end
++  end
++
++  it 'does not recover extension values stripped out of the verified object' do
++    emoji.update!(keywords: ['old'])
++    document = { '@context' => context, 'tag' => [tag] }
++    source = document.merge('tag' => [tag.merge('keywords' => ['replaced'], 'copyPermission' => 'allow')])
++    described_class.new(document, original: source).call(tag, domain)
++    expect(emoji.reload).to have_attributes(keywords: ['old'], copy_permission: 'unspecified')
++  end
++
++  it 'distinguishes invalid URL objects from field-level nulls' do
++    emoji.update!(source_url: 'https://a.test/', license_url: 'https://b.test/', related_links: ['https://c.test/'])
++    receive_tag({ 'sourceUrl' => { '@id' => nil }, 'license' => { 'url' => 'https://example.org/a' }, 'relatedLink' => [{ '@id' => 42 }] })
++    expect(emoji.reload).to have_attributes(source_url: 'https://a.test/', license_url: 'https://b.test/', related_links: ['https://c.test/'])
++  end
++
++  it 'counts the complete raw extension object, excluding unsupported terms' do
++    items = (['a' * 128] * 500) + ['b' * 19]
++    %w(k keywords http://schema.org/keywords).zip([65_529, 65_536, 65_554]).each do |key, expected|
++      fields = tag.merge('@context' => context + [{ 'k' => 'http://schema.org/keywords' }], key => items)
++      expect(ActivityPub::Parser::CustomEmojiParser.new(fields).metadata.bytesize).to eq(expected)
++    end
++    fields = tag.merge('@context' => context, 'keywords' => ['안녕', ''], 'http://schema.org/keywords' => ['A'], 'ignore' => 'x' * 100)
++    expect(ActivityPub::Parser::CustomEmojiParser.new(fields).metadata.bytesize).to eq(JSON.generate(fields.slice('keywords', 'http://schema.org/keywords')).bytesize)
++  end
++
++  it 'uses the cached policy or the initial default when the full snapshot is oversized' do
++    items = Array.new(499) { |i| i.to_s.ljust(128, 'a') }
++    [125, 126, 127].each do |length|
++      fields = { 'keywords' => items + ['b' * length], 'copyPermission' => 'deny' }
++      expect(JSON.generate(fields).bytesize).to eq(65_536 + length - 126)
++      emoji.update!(copy_permission: :allow, localizations: { en: { display_name: 'old' } })
++      receive_tag(fields)
++      if length <= 126
++        expect(emoji.reload).to have_attributes(copy_permission: 'deny', localizations: {})
++        expect { emoji.copy! }.to raise_error(CustomEmoji::CopyError)
++      else
++        expect(emoji.reload).to have_attributes(copy_permission: 'allow', localizations: { 'en' => { 'display_name' => 'old' } })
++        expect(emoji.copy!).to be_copy_permission_allow
++        stub_request(:get, url).to_return(body: attachment_fixture('emojo.png'))
++        first = receive_tag(fields.merge('name' => ':first:'))
++        expect(first.copy!).to be_copy_permission_unspecified
++      end
++    end
++  end
++end

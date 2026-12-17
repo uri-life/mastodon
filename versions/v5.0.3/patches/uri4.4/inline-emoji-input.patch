@@ -1,0 +1,1516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Sat, 12 Dec 2026 17:24:55 +0900
+Subject: [PATCH] Render shortcodes as inline emoji in post and profile inputs
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/components/autosuggest/hooks.tsx b/app/javascript/mastodon/components/autosuggest/hooks.tsx
+index fa32abf..87af622 100644
+--- a/app/javascript/mastodon/components/autosuggest/hooks.tsx
++++ b/app/javascript/mastodon/components/autosuggest/hooks.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useRef, useState } from 'react';
++import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+ 
+ import classNames from 'classnames';
+ 
+@@ -7,6 +7,7 @@ import { useThrottledCallback } from 'use-debounce';
+ import { isKeyComposing } from '@/mastodon/utils/events';
+ 
+ import { normalizeKey } from '../hotkeys/utils';
++import { inlineEditors } from '../inline_emoji_input/registry';
+ import { getAllMenuItems } from '../menu';
+ 
+ import type { AutosuggestMenuProps } from './list';
+@@ -209,24 +210,26 @@ export function useAutosuggestFloatingMenu({
+ 
+   // Update the popover on scroll or select.
+   const onUpdate = useCallback(() => {
+-    // Call the popover update callback. This enables the popover to adjust position with scroll.
+-    updatePopover.current?.();
+-
+     if (source && mirrorElement) {
+-      const vertical =
+-        getComputedStyle(source).writingMode.startsWith('vertical');
+-      if (vertical) {
++      const editor = inlineEditors.get(source);
++      const field = editor?.dom ?? source;
++      if (getComputedStyle(field).writingMode.startsWith('vertical')) {
++        updatePopover.current?.();
+         return;
+       }
+ 
+-      // Set top to scroll offset so the mirror matches the current line location.
+-      // offsetTop accounts for content above the source, like the reply preview.
+-      const lineOffset =
+-        mirrorElement.scrollHeight - mirrorElement.clientHeight;
++      // Keep the full-width Mastodon anchor and move it down to the active
++      // visual line. Inline emoji may wrap differently from their shortcodes.
++      const lineOffset = editor
++        ? editor.lineOffset()
++        : mirrorElement.scrollHeight -
++          mirrorElement.clientHeight -
++          source.scrollTop;
+       mirrorElement.style.setProperty(
+         'top',
+-        `${source.offsetTop + lineOffset - source.scrollTop}px`,
++        `${field.offsetTop + lineOffset}px`,
+       );
++      updatePopover.current?.();
+ 
+       // Get the wrapper and mirror element bounds to check if the new location is out of sight...
+       const wrapper = mirrorElement.parentElement?.getBoundingClientRect();
+@@ -238,6 +241,17 @@ export function useAutosuggestFloatingMenu({
+     }
+   }, [mirrorElement, onClear, source, updatePopover]);
+ 
++  // React's textarea selection handler doesn't run while the visible editor has focus.
++  const hasSuggestions = suggestOptions.suggestions.length > 0;
++  useLayoutEffect(() => {
++    if (!source || !hasSuggestions || !inlineEditors.has(source)) return;
++    onUpdate();
++    source.addEventListener('select', onUpdate);
++    return () => {
++      source.removeEventListener('select', onUpdate);
++    };
++  }, [hasSuggestions, onUpdate, source, text]);
++
+   // When the caret or selection changes, update the selected text and clear the composer if it doesn't include a token.
+   const onSelect: React.ReactEventHandler<AutosuggestSourceElements> =
+     useCallback(
+diff --git a/app/javascript/mastodon/components/autosuggest/list.tsx b/app/javascript/mastodon/components/autosuggest/list.tsx
+index ad61903..745d666 100644
+--- a/app/javascript/mastodon/components/autosuggest/list.tsx
++++ b/app/javascript/mastodon/components/autosuggest/list.tsx
+@@ -6,6 +6,7 @@ import { useMergedRefs } from '@/mastodon/hooks/useMergedRefs';
+ import { usePrevious } from '@/mastodon/hooks/usePrevious';
+ 
+ import { LocalCustomEmojiProvider } from '../emoji/context';
++import { inlineEditors } from '../inline_emoji_input/registry';
+ import { Menu, useMenuContext } from '../menu';
+ import { MenuCard } from '../menu/card';
+ import { Popover } from '../popover';
+@@ -77,7 +78,9 @@ const AutosuggestMenuList: React.FC<AutosuggestMenuListProps> = ({
+ 
+   useEffect(() => {
+     if (
+-      source === document.activeElement &&
++      source &&
++      (source === document.activeElement ||
++        inlineEditors.get(source)?.hasFocus) &&
+       !popover.isMenuOpen &&
+       token !== lastToken &&
+       suggestions.length > 0
+diff --git a/app/javascript/mastodon/components/emoji/picker.tsx b/app/javascript/mastodon/components/emoji/picker.tsx
+index 0341f8d..e9eca63 100644
+--- a/app/javascript/mastodon/components/emoji/picker.tsx
++++ b/app/javascript/mastodon/components/emoji/picker.tsx
+@@ -64,6 +64,7 @@ const messages = defineMessages({
+ 
+ export const EmojiPickerButton: React.FC<{
+   onPick: OnEmojiPick;
++  deferPointerFocus?: boolean;
+   disabled?: boolean;
+   placement?: Placement;
+   className?: string;
+@@ -71,6 +72,7 @@ export const EmojiPickerButton: React.FC<{
+ }> = ({
+   onPick,
+   disabled,
++  deferPointerFocus,
+   placement = 'top-start',
+   className,
+   size = 'sm',
+@@ -84,7 +86,19 @@ export const EmojiPickerButton: React.FC<{
+         size={size}
+         icon={SmileyIcon}
+         ref={setTarget}
+-        onClick={onToggle}
++        onMouseDown={
++          deferPointerFocus
++            ? (event) => {
++                // Validation on blur can move the button between press and release.
++                if (event.button === 0) event.preventDefault();
++              }
++            : undefined
++        }
++        onClick={(event) => {
++          if (deferPointerFocus)
++            event.currentTarget.focus({ preventScroll: true });
++          onToggle();
++        }}
+         aria-expanded={open}
+         className={className}
+       >
+diff --git a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+index 61ac897..04dd51e 100644
+--- a/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
++++ b/app/javascript/mastodon/components/form_fields/emoji_text_field.tsx
+@@ -62,6 +62,7 @@ export const EmojiTextInputField: FC<
+     <EmojiFieldWrapper {...wrapperProps}>
+       {(inputProps) => (
+         <TextInput
++          inlineEmoji
+           {...inputProps}
+           {...otherProps}
+           maxLength={maxLength}
+@@ -105,6 +106,7 @@ export const EmojiTextAreaField: FC<
+     <EmojiFieldWrapper {...wrapperProps}>
+       {(inputProps) => (
+         <TextArea
++          inlineEmoji
+           {...otherProps}
+           {...inputProps}
+           maxLength={maxLength}
+@@ -166,6 +168,7 @@ const EmojiFieldWrapper: FC<
+         <>
+           {children({ ...inputProps, onChange: handleChange })}
+           <EmojiPickerButton
++            deferPointerFocus
+             size='xs'
+             onPick={handlePickEmoji}
+             disabled={disabled}
+diff --git a/app/javascript/mastodon/components/form_fields/text_area_field.tsx b/app/javascript/mastodon/components/form_fields/text_area_field.tsx
+index 2bf3a81..dbe719b 100644
+--- a/app/javascript/mastodon/components/form_fields/text_area_field.tsx
++++ b/app/javascript/mastodon/components/form_fields/text_area_field.tsx
+@@ -6,13 +6,18 @@ import classNames from 'classnames';
+ import type { TextareaAutosizeProps } from 'react-textarea-autosize';
+ import TextAreaAutosize from 'react-textarea-autosize';
+ 
++import { InlineEmojiInput } from '../inline_emoji_input';
++
+ import { FormFieldWrapper } from './form_field_wrapper';
+ import type { CommonFieldWrapperProps } from './form_field_wrapper';
+ import classes from './text_input.module.scss';
+ 
+-export type TextAreaProps =
++export type TextAreaProps = {
++  inlineEmoji?: boolean | string;
++} & (
+   | ({ autoSize?: false } & ComponentPropsWithoutRef<'textarea'>)
+-  | ({ autoSize: true } & TextareaAutosizeProps);
++  | ({ autoSize: true } & TextareaAutosizeProps)
++);
+ 
+ /**
+  * A simple form field for multi-line text.
+@@ -55,7 +60,7 @@ export const TextAreaField = forwardRef<
+ TextAreaField.displayName = 'TextAreaField';
+ 
+ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
+-  ({ className, onKeyDown, autoSize, ...otherProps }, ref) => {
++  ({ className, onKeyDown, autoSize, inlineEmoji, ...otherProps }, ref) => {
+     const handleSubmitHotkey = useCallback(
+       (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+         onKeyDown?.(e);
+@@ -67,18 +72,14 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
+       [onKeyDown],
+     );
+ 
+-    if (autoSize) {
+-      return (
+-        <TextAreaAutosize
+-          {...(otherProps as TextareaAutosizeProps)}
+-          onKeyDown={handleSubmitHotkey}
+-          className={classNames(className, classes.input)}
+-          ref={ref}
+-        />
+-      );
+-    }
+-
+-    return (
++    const control = autoSize ? (
++      <TextAreaAutosize
++        {...(otherProps as TextareaAutosizeProps)}
++        onKeyDown={handleSubmitHotkey}
++        className={classNames(className, classes.input)}
++        ref={ref}
++      />
++    ) : (
+       <textarea
+         {...otherProps}
+         onKeyDown={handleSubmitHotkey}
+@@ -86,6 +87,20 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
+         ref={ref}
+       />
+     );
++    return inlineEmoji ? (
++      <InlineEmojiInput
++        minRows={
++          autoSize
++            ? (otherProps as TextareaAutosizeProps).minRows
++            : otherProps.rows
++        }
++        mode={typeof inlineEmoji === 'string' ? inlineEmoji : undefined}
++      >
++        {control}
++      </InlineEmojiInput>
++    ) : (
++      control
++    );
+   },
+ );
+ 
+diff --git a/app/javascript/mastodon/components/form_fields/text_input_field.tsx b/app/javascript/mastodon/components/form_fields/text_input_field.tsx
+index d8ce820..23499b9 100644
+--- a/app/javascript/mastodon/components/form_fields/text_input_field.tsx
++++ b/app/javascript/mastodon/components/form_fields/text_input_field.tsx
+@@ -6,12 +6,15 @@ import classNames from 'classnames';
+ import type { IconProp } from 'mastodon/components/icon';
+ import { Icon } from 'mastodon/components/icon';
+ 
++import { InlineEmojiInput } from '../inline_emoji_input';
++
+ import { FormFieldWrapper } from './form_field_wrapper';
+ import type { CommonFieldWrapperProps } from './form_field_wrapper';
+ import classes from './text_input.module.scss';
+ 
+ export interface TextInputProps extends ComponentPropsWithoutRef<'input'> {
+   icon?: IconProp;
++  inlineEmoji?: boolean;
+ }
+ 
+ interface Props extends TextInputProps, CommonFieldWrapperProps {}
+@@ -54,8 +57,18 @@ export const TextInputField = forwardRef<HTMLInputElement, Props>(
+ TextInputField.displayName = 'TextInputField';
+ 
+ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
+-  ({ type = 'text', icon, className, autoComplete, ...otherProps }, ref) => (
+-    <WrapFieldWithIcon icon={icon}>
++  (
++    {
++      type = 'text',
++      icon,
++      className,
++      autoComplete,
++      inlineEmoji,
++      ...otherProps
++    },
++    ref,
++  ) => {
++    const control = (
+       <input
+         type={type}
+         {...otherProps}
+@@ -71,8 +84,13 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
+             }
+           : null)}
+       />
+-    </WrapFieldWithIcon>
+-  ),
++    );
++    return (
++      <WrapFieldWithIcon icon={icon}>
++        {inlineEmoji ? <InlineEmojiInput>{control}</InlineEmojiInput> : control}
++      </WrapFieldWithIcon>
++    );
++  },
+ );
+ 
+ TextInput.displayName = 'TextInput';
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/editor.ts b/app/javascript/mastodon/components/inline_emoji_input/editor.ts
+new file mode 100644
+index 0000000..4dcd73e
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/editor.ts
+@@ -0,0 +1,576 @@
++import { initialState } from '@/mastodon/initial_state';
++
++import { inlineEditors } from './registry';
++import { tokenElement } from './token_element';
++import { emojiTokens } from './tokens';
++
++interface Snapshot {
++  value: string;
++  anchor: number;
++  head: number;
++}
++
++// The editable uses flat text (including newlines) and non-editable emoji.
++// Chromium also inserts a trailing BR as a caret placeholder in empty lines.
++function rawText(node: Node): string {
++  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
++  if (node instanceof HTMLElement && node.dataset.shortcode)
++    return node.dataset.shortcode;
++  if (node instanceof HTMLBRElement) return node.nextSibling ? '\n' : '';
++  // Browsers can deliver multiline input as sibling block elements.
++  let value = '';
++  let afterBlock = false;
++  for (const child of node.childNodes) {
++    const block =
++      child instanceof HTMLDivElement || child instanceof HTMLParagraphElement;
++    if (child.previousSibling && (block || afterBlock)) value += '\n';
++    value += rawText(child);
++    afterBlock = block;
++  }
++  return value;
++}
++
++export function mountEditor(
++  source: HTMLInputElement | HTMLTextAreaElement,
++  initialMode: string,
++) {
++  const single = source instanceof HTMLInputElement;
++  const prototype = single
++    ? HTMLInputElement.prototype
++    : HTMLTextAreaElement.prototype;
++  const root = document.createElement('div');
++  const abort = new AbortController();
++  const { signal } = abort;
++  const images = initialState?.compose.inline_emoji_images ?? {};
++  let mode = initialMode;
++  let current: Snapshot = {
++    value: source.value,
++    anchor: source.selectionStart ?? 0,
++    head: source.selectionEnd ?? 0,
++  };
++  let composing = false;
++  let lastTypingEnd: number | undefined;
++  const undo: Snapshot[] = [],
++    redo: Snapshot[] = [];
++  const focused = () => document.activeElement === root;
++
++  function offset(node: Node, end: number) {
++    const range = document.createRange();
++    range.selectNodeContents(root);
++    range.setEnd(node, end);
++    return rawText(range.cloneContents()).length;
++  }
++  function point(position: number): [Node, number] {
++    let index = 0;
++    for (const child of root.childNodes) {
++      const length = rawText(child).length;
++      if (child.nodeType === Node.TEXT_NODE && position <= length)
++        return [child, position];
++      if (position < length) return [root, index + Number(position > 0)];
++      position -= length;
++      index++;
++    }
++    return [
++      root,
++      root.lastChild instanceof HTMLBRElement ? Math.max(0, index - 1) : index,
++    ];
++  }
++  function rememberSelection() {
++    const sel = document.getSelection();
++    if (
++      !focused() ||
++      !sel?.anchorNode ||
++      !sel.focusNode ||
++      !root.contains(sel.anchorNode) ||
++      !root.contains(sel.focusNode)
++    )
++      return;
++    const anchor = offset(sel.anchorNode, sel.anchorOffset);
++    const head = sel.isCollapsed
++      ? anchor
++      : offset(sel.focusNode, sel.focusOffset);
++    if (current.anchor === anchor && current.head === head) return;
++    current = { ...current, anchor, head };
++    syncSelection();
++  }
++  function syncSelection() {
++    const { anchor, head } = current;
++    const start = Math.min(anchor, head),
++      end = Math.max(anchor, head);
++    const direction = anchor > head ? 'backward' : 'forward';
++    if (
++      source.selectionStart !== start ||
++      source.selectionEnd !== end ||
++      (start !== end && source.selectionDirection !== direction)
++    )
++      source.setSelectionRange(start, end, direction);
++  }
++  function restoreSelection() {
++    if (focused())
++      document
++        .getSelection()
++        ?.setBaseAndExtent(...point(current.anchor), ...point(current.head));
++  }
++  function render() {
++    const nodes: Node[] = [];
++    // Reuse untouched DOM so typing beside an emoji keeps its image and caret.
++    function appendText(text: string) {
++      if (!text) return;
++      const old = root.childNodes[nodes.length];
++      nodes.push(
++        old instanceof Text && old.data === text
++          ? old
++          : document.createTextNode(text),
++      );
++    }
++    let start = 0;
++    for (const token of emojiTokens(current.value, mode, images)) {
++      appendText(current.value.slice(start, token.from));
++      const old = root.childNodes[nodes.length];
++      if (old instanceof HTMLElement && old.dataset.shortcode === token.raw) {
++        nodes.push(old);
++      } else {
++        const span = tokenElement(token);
++        span.contentEditable = 'false';
++        span.dataset.shortcode = token.raw;
++        nodes.push(span);
++      }
++      start = token.to;
++    }
++    appendText(current.value.slice(start));
++    if (current.value.endsWith('\n')) {
++      nodes.push(
++        root.lastChild instanceof HTMLBRElement
++          ? root.lastChild
++          : document.createElement('br'),
++      );
++    }
++    if (
++      nodes.length !== root.childNodes.length ||
++      nodes.some((node, i) => node !== root.childNodes[i])
++    ) {
++      root.replaceChildren(...nodes);
++    }
++    restoreSelection();
++  }
++  function publish() {
++    Reflect.set(prototype, 'value', current.value, source);
++    syncSelection();
++    source.dispatchEvent(new Event('input', { bubbles: true }));
++  }
++
++  function checkpoint() {
++    undo.push(current);
++    if (undo.length > 200) undo.shift();
++    redo.length = 0;
++    lastTypingEnd = undefined;
++  }
++  function normalize(text: string) {
++    return single ? text.replace(/\r\n?|\n/g, ' ') : text;
++  }
++  function exceedsLimit(value: string) {
++    return (
++      source.maxLength >= 0 &&
++      value.length > source.maxLength &&
++      value.length > current.value.length
++    );
++  }
++  function replace(text: string) {
++    text = normalize(text);
++    const start = Math.min(current.anchor, current.head),
++      end = Math.max(current.anchor, current.head);
++    const value =
++      current.value.slice(0, start) + text + current.value.slice(end);
++    if (exceedsLimit(value)) return;
++    current = {
++      value,
++      anchor: start + text.length,
++      head: start + text.length,
++    };
++    render();
++    publish();
++  }
++  function history(back: boolean) {
++    if (source.disabled || source.readOnly) return;
++    const next = (back ? undo : redo).pop();
++    if (!next) return;
++    (back ? redo : undo).push(current);
++    lastTypingEnd = undefined;
++    current = next;
++    render();
++    publish();
++  }
++  root.addEventListener(
++    'beforeinput',
++    (event) => {
++      if (composing || event.isComposing) return;
++      rememberSelection();
++      if (
++        event.inputType === 'historyUndo' ||
++        event.inputType === 'historyRedo'
++      ) {
++        event.preventDefault();
++        history(event.inputType === 'historyUndo');
++        return;
++      }
++      if (
++        event.inputType !== 'insertText' ||
++        current.anchor !== current.head ||
++        current.head !== lastTypingEnd
++      )
++        checkpoint();
++      if (
++        event.inputType === 'insertParagraph' ||
++        event.inputType === 'insertLineBreak'
++      ) {
++        event.preventDefault();
++        if (!single) replace('\n');
++      }
++    },
++    { signal },
++  );
++  function readInput() {
++    const value = normalize(rawText(root));
++    if (exceedsLimit(value)) {
++      if (!composing) {
++        render();
++        syncSelection();
++      }
++      return;
++    }
++    current = { ...current, value };
++    rememberSelection();
++    if (!composing) render();
++    publish();
++  }
++  root.addEventListener(
++    'input',
++    (event) => {
++      event.stopPropagation();
++      readInput();
++      lastTypingEnd =
++        !composing && event.inputType === 'insertText'
++          ? current.head
++          : undefined;
++    },
++    { signal },
++  );
++  root.addEventListener(
++    'compositionstart',
++    () => {
++      rememberSelection();
++      checkpoint();
++      composing = true;
++    },
++    { signal },
++  );
++  root.addEventListener(
++    'compositionend',
++    () => {
++      composing = false;
++      readInput();
++    },
++    { signal },
++  );
++  function moveAcrossEmoji(
++    key: 'ArrowLeft' | 'ArrowRight',
++    extend: boolean,
++  ) {
++    const selection = document.getSelection();
++    if (!selection?.focusNode || (!extend && !selection.isCollapsed))
++      return false;
++    const node = selection.focusNode;
++    const index = selection.focusOffset;
++    const forward =
++      (key === 'ArrowRight') === (getComputedStyle(root).direction === 'ltr');
++    let adjacent: Node | null | undefined;
++    if (node === root) {
++      adjacent = root.childNodes[forward ? index : index - 1];
++    } else if (node instanceof Text && node.parentNode === root) {
++      if (forward && index === node.length) adjacent = node.nextSibling;
++      if (!forward && index === 0) adjacent = node.previousSibling;
++    }
++    if (!(adjacent instanceof HTMLElement && adjacent.dataset.shortcode))
++      return false;
++
++    const range = document.createRange();
++    range.selectNode(adjacent);
++    range.collapse(!forward);
++    if (extend && selection.anchorNode) {
++      // A text endpoint and its parent's child boundary can be the same caret.
++      if (
++        offset(range.startContainer, range.startOffset) !==
++          offset(selection.anchorNode, selection.anchorOffset)
++      ) {
++        selection.extend(range.startContainer, range.startOffset);
++      } else {
++        selection.collapse(selection.anchorNode, selection.anchorOffset);
++      }
++    } else {
++      selection.collapse(range.startContainer, range.startOffset);
++    }
++    rememberSelection();
++    return true;
++  }
++  root.addEventListener(
++    'keydown',
++    (event) => {
++      event.stopPropagation();
++      // WebKit can navigate back on a Backspace forwarded to an unfocused field.
++      if (event.key === 'Backspace') return;
++      if (!source.dispatchEvent(new KeyboardEvent('keydown', event))) {
++        event.preventDefault();
++        return;
++      }
++      if (
++        (event.key === 'ArrowRight' || event.key === 'ArrowLeft') &&
++        !event.altKey &&
++        !event.ctrlKey &&
++        !event.metaKey &&
++        !event.isComposing &&
++        !composing &&
++        moveAcrossEmoji(event.key, event.shiftKey)
++      ) {
++        event.preventDefault();
++        return;
++      }
++      if (single && event.key === 'Enter' && !event.isComposing) {
++        event.preventDefault();
++        source.form?.requestSubmit();
++        return;
++      }
++      if (
++        (event.metaKey || event.ctrlKey) &&
++        !event.altKey &&
++        !event.isComposing
++      ) {
++        const key = event.key.toLowerCase();
++        if (key === 'z' || key === 'y') {
++          event.preventDefault();
++          history(key === 'z' && !event.shiftKey);
++        }
++      }
++    },
++    { signal },
++  );
++  function copy(event: ClipboardEvent) {
++    rememberSelection();
++    if (current.anchor === current.head || !event.clipboardData) return;
++    const start = Math.min(current.anchor, current.head),
++      end = Math.max(current.anchor, current.head);
++    event.preventDefault();
++    event.clipboardData.setData('text/plain', current.value.slice(start, end));
++    if (event.type === 'cut' && !source.readOnly && !source.disabled) {
++      checkpoint();
++      replace('');
++    }
++  }
++  root.addEventListener('copy', copy, { signal });
++  root.addEventListener('cut', copy, { signal });
++  root.addEventListener(
++    'paste',
++    (event) => {
++      event.stopPropagation();
++      event.preventDefault();
++      rememberSelection();
++      if (
++        source.dispatchEvent(new ClipboardEvent('paste', event)) &&
++        event.clipboardData &&
++        !source.disabled &&
++        !source.readOnly
++      ) {
++        const text = event.clipboardData.getData('text/plain');
++        if (!text) return;
++        checkpoint();
++        replace(text.replace(/\r\n?/g, '\n'));
++      }
++    },
++    { signal },
++  );
++  root.addEventListener(
++    'drop',
++    (event) => {
++      event.stopPropagation();
++      if (!source.dispatchEvent(new DragEvent('drop', event)))
++        event.preventDefault();
++    },
++    { signal },
++  );
++  root.addEventListener(
++    'focus',
++    () => {
++      restoreSelection();
++      source.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
++    },
++    { signal },
++  );
++  root.addEventListener(
++    'blur',
++    (event) => {
++      lastTypingEnd = undefined;
++      source.dispatchEvent(
++        new FocusEvent('focusout', {
++          bubbles: true,
++          relatedTarget: event.relatedTarget,
++        }),
++      );
++    },
++    { signal },
++  );
++  document.addEventListener('selectionchange', rememberSelection, { signal });
++  function readSourceSelection() {
++    const start = source.selectionStart ?? 0,
++      end = source.selectionEnd ?? start;
++    const backwards = source.selectionDirection === 'backward';
++    const anchor = backwards ? end : start,
++      head = backwards ? start : end;
++    if (current.anchor !== anchor || current.head !== head) {
++      current = { ...current, anchor, head };
++      restoreSelection();
++    }
++  }
++  source.addEventListener('select', readSourceSelection, { signal });
++  source.addEventListener(
++    'focus',
++    () => {
++      // WebKit reports a transient zero selection while the source gains focus.
++      root.focus({ preventScroll: true });
++      readSourceSelection();
++    },
++    { signal },
++  );
++
++  const attributes = [
++    'aria-required',
++    'aria-invalid',
++    'aria-autocomplete',
++    'aria-haspopup',
++    'aria-expanded',
++    'aria-controls',
++    'aria-activedescendant',
++    'aria-labelledby',
++    'aria-describedby',
++    'dir',
++    'lang',
++    'spellcheck',
++    'autocapitalize',
++    'inputmode',
++  ];
++  function configure() {
++    root.className = source.className
++      .split(' ')
++      .filter((name) => name !== 'inline-emoji-source')
++      .concat('inline-emoji-editor')
++      .join(' ');
++    root.contentEditable =
++      source.disabled || source.readOnly ? 'false' : 'plaintext-only';
++    root.setAttribute('role', 'textbox');
++    root.setAttribute('aria-multiline', String(!single));
++    root.setAttribute('aria-disabled', String(source.disabled));
++    root.setAttribute(
++      'aria-label',
++      source.getAttribute('aria-label') ??
++        source.labels?.[0]?.textContent ??
++        source.placeholder,
++    );
++    root.setAttribute('aria-placeholder', source.placeholder);
++    for (const name of attributes) {
++      const value = source.getAttribute(name);
++      if (value === null) root.removeAttribute(name);
++      else root.setAttribute(name, value);
++    }
++  }
++  const wasFocused = document.activeElement === source;
++  const tab = source.getAttribute('tabindex'),
++    hidden = source.getAttribute('aria-hidden');
++  configure();
++  source.after(root);
++  source.tabIndex = -1;
++  source.setAttribute('aria-hidden', 'true');
++  source.classList.add('inline-emoji-source');
++  render();
++  if (wasFocused) root.focus({ preventScroll: true });
++  const observer = new MutationObserver(configure);
++  observer.observe(source, {
++    attributes: true,
++    attributeFilter: [
++      ...attributes,
++      'class',
++      'placeholder',
++      'aria-label',
++      'disabled',
++      'readonly',
++    ],
++  });
++  inlineEditors.set(source, {
++    dom: root,
++    get hasFocus() {
++      return focused();
++    },
++    lineOffset() {
++      const range = document.createRange();
++      const [node, index] = point(current.head);
++      range.setStart(node, index);
++      range.collapse(true);
++      let rect = range.getBoundingClientRect();
++      if (!rect.height && node === root) {
++        const adjacent = root.childNodes[index - 1] ?? root.childNodes[index];
++        if (adjacent instanceof HTMLElement)
++          rect = adjacent.getBoundingClientRect();
++      }
++      if (!rect.height) return 0;
++      const style = getComputedStyle(root),
++        height = parseFloat(style.lineHeight);
++      return (
++        Math.max(
++          0,
++          Math.floor(
++            (rect.top +
++              rect.height / 2 -
++              root.getBoundingClientRect().top -
++              parseFloat(style.paddingTop)) /
++              height,
++          ),
++        ) * height
++      );
++    },
++  });
++  return {
++    sync(nextMode: string) {
++      if (source.value === current.value && mode === nextMode) return;
++      mode = nextMode;
++      if (source.value !== current.value) {
++        const { value, anchor, head } = current,
++          start = Math.min(anchor, head),
++          end = Math.max(anchor, head);
++        const next = source.value;
++        const pos =
++          next.startsWith(value.slice(0, start)) &&
++          next.endsWith(value.slice(end))
++            ? Math.max(start, next.length - (value.length - end))
++            : (source.selectionEnd ?? next.length);
++        if (next) checkpoint();
++        else {
++          undo.length = 0;
++          redo.length = 0;
++        }
++        current = { value: next, anchor: pos, head: pos };
++      }
++      render();
++      syncSelection();
++    },
++    destroy() {
++      const restore = focused();
++      observer.disconnect();
++      abort.abort();
++      inlineEditors.delete(source);
++      root.remove();
++      source.classList.remove('inline-emoji-source');
++      if (tab === null) source.removeAttribute('tabindex');
++      else source.setAttribute('tabindex', tab);
++      if (hidden === null) source.removeAttribute('aria-hidden');
++      else source.setAttribute('aria-hidden', hidden);
++      if (restore && source.isConnected) source.focus({ preventScroll: true });
++    },
++  };
++}
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/index.tsx b/app/javascript/mastodon/components/inline_emoji_input/index.tsx
+new file mode 100644
+index 0000000..13df465
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/index.tsx
+@@ -0,0 +1,58 @@
++import { useLayoutEffect, useRef } from 'react';
++import type { ReactNode } from 'react';
++
++import { mountEditor } from './editor';
++
++import './style.scss';
++
++type Source = HTMLInputElement | HTMLTextAreaElement;
++
++export const InlineEmojiInput = ({
++  children,
++  minRows,
++  mode = 'text/plain',
++}: {
++  children: ReactNode;
++  minRows?: number;
++  mode?: string;
++}) => {
++  const host = useRef<HTMLDivElement>(null);
++  const mounted = useRef<{
++    source: Source;
++    editor: ReturnType<typeof mountEditor>;
++  } | null>(null);
++  useLayoutEffect(() => {
++    const source = host.current?.querySelector<Source>('input,textarea');
++    if (!source || !host.current) return;
++    if (mounted.current?.source !== source) {
++      mounted.current?.editor.destroy();
++      mounted.current = {
++        source,
++        editor: mountEditor(source, mode),
++      };
++    }
++    mounted.current.editor.sync(mode);
++  });
++  useLayoutEffect(
++    () => () => {
++      mounted.current?.editor.destroy();
++      mounted.current = null;
++    },
++    [],
++  );
++  return (
++    <div
++      className='inline-emoji-control'
++      ref={host}
++      style={
++        minRows
++          ? {
++              ['--inline-emoji-min-height' as string]: `calc(${minRows} * round(nearest, 1lh, 1px))`,
++            }
++          : undefined
++      }
++    >
++      {children}
++    </div>
++  );
++};
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/registry.ts b/app/javascript/mastodon/components/inline_emoji_input/registry.ts
+new file mode 100644
+index 0000000..6f78b58
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/registry.ts
+@@ -0,0 +1,7 @@
++interface InlineEditor {
++  dom: HTMLElement;
++  readonly hasFocus: boolean;
++  lineOffset(): number;
++}
++
++export const inlineEditors = new WeakMap<HTMLElement, InlineEditor>();
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/style.scss b/app/javascript/mastodon/components/inline_emoji_input/style.scss
+new file mode 100644
+index 0000000..78de5c3
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/style.scss
+@@ -0,0 +1,53 @@
++.inline-emoji-control {
++  display: contents;
++
++  > .inline-emoji-source {
++    position: absolute !important;
++    width: 1px !important;
++    height: 1px !important;
++    min-height: 0 !important;
++    max-height: 1px !important;
++    padding: 0 !important;
++    margin: 0 !important;
++    clip-path: inset(50%);
++    pointer-events: none;
++  }
++
++  &:has(~ button) > .inline-emoji-editor {
++    box-sizing: content-box;
++    width: auto;
++    min-height: var(--inline-emoji-min-height, 1lh);
++    padding-inline-end: calc(24px + var(--space-2));
++  }
++
++  > .inline-emoji-editor {
++    min-width: 0;
++    white-space: break-spaces;
++    overflow-wrap: anywhere;
++    cursor: text;
++
++    &[aria-multiline='false'] {
++      white-space: pre;
++      overflow-x: auto;
++      scrollbar-width: none;
++    }
++
++    &:empty::before {
++      content: attr(aria-placeholder);
++      color: var(--color-text-secondary);
++      pointer-events: none;
++    }
++
++    &:focus {
++      outline: var(--outline-focus-default);
++      outline-offset: -2px;
++    }
++  }
++}
++.inline-emoji-token img {
++  height: 1em;
++  width: auto;
++  vertical-align: -0.12em;
++  // Start native text selection on the token when dragging from its image.
++  pointer-events: none;
++}
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/token_element.ts b/app/javascript/mastodon/components/inline_emoji_input/token_element.ts
+new file mode 100644
+index 0000000..e16f77d
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/token_element.ts
+@@ -0,0 +1,27 @@
++import type { EmojiToken } from './tokens';
++
++export function tokenElement(token: EmojiToken) {
++  const { raw, image, unicode } = token;
++  const span = document.createElement('span');
++  span.className = 'inline-emoji-token';
++  span.title = raw;
++  span.setAttribute('role', 'img');
++  span.setAttribute('aria-label', raw);
++  if (image) {
++    const img = document.createElement('img');
++    img.alt = raw;
++    img.draggable = false;
++    img.addEventListener(
++      'error',
++      () => {
++        span.textContent = raw;
++      },
++      { once: true },
++    );
++    img.src = image;
++    span.append(img);
++  } else {
++    span.textContent = unicode ?? raw;
++  }
++  return span;
++}
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/tokens.test.ts b/app/javascript/mastodon/components/inline_emoji_input/tokens.test.ts
+new file mode 100644
+index 0000000..3d9366c
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/tokens.test.ts
+@@ -0,0 +1,55 @@
++import { emojiTokens } from './tokens';
++
++const images = { wave: '/wave.png', 'my-cat': '/cat.png' };
++const scan = (text: string, mode = 'text/plain') =>
++  emojiTokens(text, mode, images);
++
++describe('inline emoji input', () => {
++  it('prefers local images, resolves standard aliases and retains source offsets', () => {
++    const text = '한:wave::my-cat::thumbsup:글 :missing: :wav';
++    const tokens = scan(text);
++    expect(tokens.map((token) => text.slice(token.from, token.to))).toEqual([
++      ':wave:',
++      ':my-cat:',
++      ':thumbsup:',
++    ]);
++    expect(tokens.map((token) => token.image ?? token.unicode)).toEqual([
++      '/wave.png',
++      '/cat.png',
++      '👍',
++    ]);
++  });
++
++  it('handles Markdown input like plain text', () => {
++    const text = '`:wave:` [:my-cat:](/p/:wave:/)';
++    expect(scan(text, 'text/markdown')).toEqual(scan(text));
++    expect(scan(text).map((token) => token.raw)).toEqual([
++      ':wave:',
++      ':my-cat:',
++      ':wave:',
++    ]);
++  });
++
++  it('preserves MFM code and link destinations', () => {
++    const text =
++      ':wave: `:wave:`\n\n```\n:wave:\n```\n\n[:my-cat:](/p/:wave:/) https://example.org/:wave:/';
++    expect(
++      scan(text, 'text/x.misskeymarkdown').map((token) => token.raw),
++    ).toEqual([':wave:', ':my-cat:']);
++  });
++
++  it('respects MFM literal regions and inline effects', () => {
++    const text = String.raw`<plain>:wave:</plain> \(:wave:\) \[:wave:\] $[spin :my-cat:]`;
++    expect(
++      scan(text, 'text/x.misskeymarkdown').map((token) => token.raw),
++    ).toEqual([':my-cat:']);
++  });
++
++  it('leaves literal URLs, unfinished codes, ASCII word interiors and unknown names intact', () => {
++    expect(
++      scan(
++        'https://example.org/:wave:/ foo:wave: :wave:bar :wave :nope: :constructor:',
++      ),
++    ).toEqual([]);
++  });
++});
+diff --git a/app/javascript/mastodon/components/inline_emoji_input/tokens.ts b/app/javascript/mastodon/components/inline_emoji_input/tokens.ts
+new file mode 100644
+index 0000000..7b6f1b6
+--- /dev/null
++++ b/app/javascript/mastodon/components/inline_emoji_input/tokens.ts
+@@ -0,0 +1,79 @@
++import { extractUrlsWithIndices } from '@agulbra/uts58';
++
++import data from '@/mastodon/features/emoji/emoji_data.json';
++
++const standard = new Map<string, string>();
++for (const [code, entry] of Object.entries(data.emojis)) {
++  standard.set(
++    code,
++    String.fromCodePoint(...entry.b.split('-').map((hex) => parseInt(hex, 16))),
++  );
++}
++for (const [alias, code] of Object.entries(data.aliases)) {
++  const unicode = standard.get(code);
++  if (unicode) standard.set(alias, unicode);
++}
++
++interface Span {
++  from: number;
++  to: number;
++}
++export interface EmojiToken extends Span {
++  raw: string;
++  image?: string;
++  unicode?: string;
++}
++
++const mfmLiterals = new RegExp(
++  [
++    /<plain>[\s\S]*?(?:<\/plain>|(?![\s\S]))/,
++    /^ {0,3}`{3,}[^\n]*\n[\s\S]*?(?:^ {0,3}`{3,}[ \t]*$|(?![\s\S]))/,
++    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/,
++    /\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/,
++    /\]\((?:\\.|[^()\\]|\([^()]*\))*\)/,
++    /\\:/,
++  ]
++    .map((pattern) => pattern.source)
++    .join('|'),
++  'gim',
++);
++
++function literalRanges(text: string, mode: string): Span[] {
++  const ranges = extractUrlsWithIndices(text, {
++    extractUrlsWithoutProtocol: false,
++  }).map(({ indices: [from, to] }) => ({ from, to }));
++
++  if (mode === 'text/x.misskeymarkdown') {
++    // Keep MFM literal text and link destinations visible in source form.
++    for (const match of text.matchAll(mfmLiterals)) {
++      ranges.push({ from: match.index, to: match.index + match[0].length });
++    }
++  }
++  return ranges.sort((a, b) => a.from - b.from);
++}
++
++export function emojiTokens(
++  text: string,
++  mode: string,
++  images: Record<string, string>,
++): EmojiToken[] {
++  if (!text.includes(':')) return [];
++  const literal = literalRanges(text, mode);
++  const tokens: EmojiToken[] = [];
++  let range = 0;
++  for (const match of text.matchAll(
++    /[A-Za-z0-9_]:|:([A-Za-z0-9_+-]+):(?![A-Za-z0-9_])/g,
++  )) {
++    const code = match[1];
++    if (!code) continue;
++    const from = match.index;
++    const to = from + match[0].length;
++    while ((literal[range]?.to ?? Infinity) <= from) range++;
++    if ((literal[range]?.from ?? Infinity) < to) continue;
++    const image = Object.hasOwn(images, code) ? images[code] : undefined;
++    const unicode = standard.get(code);
++    if (image || unicode)
++      tokens.push({ from, to, raw: match[0], image, unicode });
++  }
++  return tokens;
++}
+diff --git a/app/javascript/mastodon/features/compose/components/sensitive.tsx b/app/javascript/mastodon/features/compose/components/sensitive.tsx
+index 62ed19c..cd34525 100644
+--- a/app/javascript/mastodon/features/compose/components/sensitive.tsx
++++ b/app/javascript/mastodon/features/compose/components/sensitive.tsx
+@@ -8,6 +8,7 @@ import { changeComposeSpoilerText } from '@/mastodon/actions/compose';
+ import { TextInput } from '@/mastodon/components/form_fields';
+ import { normalizeKey } from '@/mastodon/components/hotkeys/utils';
+ import { Icon } from '@/mastodon/components/icon';
++import { inlineEditors } from '@/mastodon/components/inline_emoji_input/registry';
+ import { useToggle } from '@/mastodon/hooks/useToggle';
+ import {
+   clearComposerErrors,
+@@ -62,7 +63,8 @@ export const ComposeSensitiveField: React.FC<
+         return false;
+       } else if (key === 'escape') {
+         event.preventDefault();
+-        inputRef.current?.blur();
++        const input = event.currentTarget;
++        (inlineEditors.get(input)?.dom ?? input).blur();
+         return false;
+       }
+       return;
+@@ -71,7 +73,10 @@ export const ComposeSensitiveField: React.FC<
+   );
+ 
+   const onWrapperClick: React.MouseEventHandler = useCallback((event) => {
+-    if (event.target instanceof HTMLInputElement) {
++    if (
++      event.target instanceof HTMLInputElement ||
++      (event.target instanceof Element && event.target.closest('.inline-emoji-editor'))
++    ) {
+       return;
+     }
+     inputRef.current?.focus();
+@@ -90,6 +95,7 @@ export const ComposeSensitiveField: React.FC<
+       <TextInput
+         {...props}
+         ref={inputRef}
++        inlineEmoji
+         aria-required='true'
+         value={sensitiveText}
+         onChange={onChange}
+diff --git a/app/javascript/mastodon/features/compose/components/textarea.tsx b/app/javascript/mastodon/features/compose/components/textarea.tsx
+index 9d869a4..d1502b9 100644
+--- a/app/javascript/mastodon/features/compose/components/textarea.tsx
++++ b/app/javascript/mastodon/features/compose/components/textarea.tsx
+@@ -69,6 +69,8 @@ const selectComposeTextState = createAppSelector(
+   (compose) => ({
+     text: compose.get('text') as string,
+     lang: compose.get('language') as string,
++    contentType:
++      (compose.get('content_type') as string | undefined) ?? 'text/plain',
+     isSubmitting: !!compose.get('is_submitting'),
+   }),
+ );
+@@ -84,7 +86,9 @@ export const ComposeTextarea: React.FC<ComposeTextareaProps> = ({
+ 
+   // Selectors
+   const type = useAppSelector(selectComposeType);
+-  const { text, lang, isSubmitting } = useAppSelector(selectComposeTextState);
++  const { text, lang, contentType, isSubmitting } = useAppSelector(
++    selectComposeTextState,
++  );
+   const { hasAttachments } = useAppSelector(selectComposeHasAttachments);
+   const hasErrors = useAppSelector(
+     (state) => state.composer.publishErrors.length > 0,
+@@ -188,6 +192,7 @@ export const ComposeTextarea: React.FC<ComposeTextareaProps> = ({
+ 
+       <TextArea
+         {...textAreaProps}
++        inlineEmoji={contentType}
+         dir='auto'
+         id={COMPOSER_TEXTAREA_ID}
+         className={classNames(className, classes.textarea)}
+diff --git a/app/javascript/mastodon/features/compose/styles.module.scss b/app/javascript/mastodon/features/compose/styles.module.scss
+index aa5ae21..ca5929d 100644
+--- a/app/javascript/mastodon/features/compose/styles.module.scss
++++ b/app/javascript/mastodon/features/compose/styles.module.scss
+@@ -150,6 +150,10 @@
+     outline: var(--outline-focus-default);
+     outline-offset: -2px;
+ 
++    :global(.inline-emoji-editor:empty)::before {
++      color: transparent;
++    }
++
+     &,
+     input {
+       &::placeholder {
+@@ -172,6 +176,11 @@
+     color: var(--color-text-primary);
+   }
+ 
++  // The wrapper draws the focus ring for the whole warning field.
++  .sensitive:global(.inline-emoji-editor) {
++    outline: none;
++  }
++
+   > svg {
+     width: 20px;
+     height: 20px;
+@@ -222,6 +231,14 @@
+   }
+ }
+ 
++.textareaWrapper .textarea:global(.inline-emoji-editor) {
++  min-height: max(3lh, var(--inline-emoji-min-height, 0px));
++
++  &:focus::before {
++    color: transparent;
++  }
++}
++
+ textarea.textarea {
+   resize: none;
+ }
+@@ -235,7 +252,6 @@ textarea.textarea {
+   right: 0;
+   white-space: pre-wrap; // This makes the formatting match the text area.
+   padding: var(--space-2); // Matches the default textarea component.
+-  margin-inline: calc(-1 * var(--space-2));
+ }
+ 
+ .attachments {
+diff --git a/app/javascript/mastodon/features/onboarding/profile.tsx b/app/javascript/mastodon/features/onboarding/profile.tsx
+index 1b73bad..ef511d5 100644
+--- a/app/javascript/mastodon/features/onboarding/profile.tsx
++++ b/app/javascript/mastodon/features/onboarding/profile.tsx
+@@ -235,6 +235,7 @@ export const Profile: React.FC<{
+             onChange={handleDisplayNameChange}
+             status={errors?.display_name ? 'error' : undefined}
+             id='display_name'
++            inlineEmoji
+           />
+ 
+           <TextAreaField
+@@ -255,6 +256,7 @@ export const Profile: React.FC<{
+             onChange={handleNoteChange}
+             status={errors?.note ? 'error' : undefined}
+             id='note'
++            inlineEmoji
+           />
+ 
+           <ToggleField
+diff --git a/app/javascript/mastodon/initial_state.ts b/app/javascript/mastodon/initial_state.ts
+index ffacc33..53edb2a 100644
+--- a/app/javascript/mastodon/initial_state.ts
++++ b/app/javascript/mastodon/initial_state.ts
+@@ -77,6 +77,7 @@ interface InitialStateCompose {
+   default_sensitive?: boolean;
+   default_language?: string;
+   default_quote_policy?: string;
++  inline_emoji_images?: Record<string, string>;
+   me?: string;
+ }
+ 
+diff --git a/app/serializers/initial_state_serializer.rb b/app/serializers/initial_state_serializer.rb
+index 9a3d2a2..a17faba 100644
+--- a/app/serializers/initial_state_serializer.rb
++++ b/app/serializers/initial_state_serializer.rb
+@@ -63,6 +63,10 @@ class InitialStateSerializer < ActiveModel::Serializer
+       store[:default_quote_policy] = object_account_user.setting_default_quote_policy
+     end
+ 
++    if object.current_account
++      store[:inline_emoji_images] = CustomEmoji.local.enabled.to_h { |emoji| [emoji.shortcode, full_asset_url(emoji.image.url(:static))] }
++    end
++
+     store[:text] = object.text if object.text
+ 
+     store
+diff --git a/spec/system/inline_emoji_input_spec.rb b/spec/system/inline_emoji_input_spec.rb
+new file mode 100644
+index 0000000..ab4058f
+--- /dev/null
++++ b/spec/system/inline_emoji_input_spec.rb
+@@ -0,0 +1,130 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'Inline emoji editing', :js, :streaming do
++  include ProfileStories
++
++  let(:finished_onboarding) { true }
++
++  def open_composer
++    as_a_logged_in_user
++    within('nav') { click_on frontend_translations('tabs_bar.publish') }
++  end
++
++  it 'moves the caret across consecutive rendered emoji', :attachment_processing do
++    Fabricate(:custom_emoji, shortcode: 'wave_cat')
++    open_composer
++
++    page.driver.with_playwright_page do |browser|
++      editor = browser.locator('#composer-text + [contenteditable]')
++      editor.fill(':wave::wave_cat:')
++      editor.locator('img[alt=":wave_cat:"]').wait_for(state: 'visible')
++      editor.evaluate('el => getSelection().collapse(el, 0)')
++      editor.press('ArrowRight')
++      editor.press('ArrowRight')
++      browser.keyboard.insert_text('!')
++      expect(browser.locator('#composer-text').input_value).to eq(':wave::wave_cat:!')
++      editor.press('ArrowLeft')
++      editor.press('ArrowLeft')
++      browser.keyboard.insert_text('?')
++      expect(browser.locator('#composer-text').input_value).to eq(':wave:?:wave_cat:!')
++    end
++  end
++
++  it 'extends and shrinks a selection across a custom emoji', :attachment_processing do
++    Fabricate(:custom_emoji, shortcode: 'wave_cat')
++    open_composer
++
++    page.driver.with_playwright_page do |browser|
++      source = browser.locator('#composer-text')
++      editor = browser.locator('#composer-text + [contenteditable]')
++      editor.fill('A :wave_cat::wave: B')
++      editor.locator('img[alt=":wave_cat:"]').wait_for(state: 'visible')
++      editor.evaluate('el => getSelection().collapse(el.firstChild, 2)')
++      selected_text = -> { source.evaluate('el => el.value.slice(el.selectionStart, el.selectionEnd)') }
++
++      editor.press('Shift+ArrowRight')
++      expect(selected_text.call).to eq(':wave_cat:')
++      editor.press('Shift+ArrowRight')
++      expect(selected_text.call).to eq(':wave_cat::wave:')
++      editor.press('Shift+ArrowLeft')
++      expect(selected_text.call).to eq(':wave_cat:')
++      browser.keyboard.insert_text('!')
++      expect(source.input_value).to eq('A !:wave: B')
++    end
++  end
++
++  it 'keeps the composer aligned when deleting its last custom emoji', :attachment_processing do
++    Fabricate(:custom_emoji, shortcode: 'wave_cat')
++    open_composer
++
++    page.driver.with_playwright_page do |browser|
++      editor = browser.locator('#composer-text + [contenteditable]')
++      horizontal_scroll = -> { editor.evaluate('el => el.offsetParent.scrollLeft') }
++      expect(horizontal_scroll.call).to eq(0)
++
++      editor.press_sequentially(':wave_cat:')
++      editor.locator('img[alt=":wave_cat:"]').wait_for(state: 'visible')
++      editor.press('Backspace')
++
++      expect(browser.locator('#composer-text').input_value).to eq('')
++      expect(horizontal_scroll.call).to eq(0)
++      browser.keyboard.insert_text('x')
++      expect(browser.locator('#composer-text').input_value).to eq('x')
++    end
++  end
++
++  it 'keeps the text and selection when pasting without plain text' do
++    open_composer
++
++    page.driver.with_playwright_page do |browser|
++      editor = browser.locator('#composer-text + [contenteditable]')
++      editor.fill('hello')
++      editor.press('ControlOrMeta+a')
++      editor.evaluate(<<~JS)
++        el => {
++          const data = new DataTransfer();
++          data.setData('text/html', '<img alt="cat">');
++          el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
++        }
++      JS
++
++      expect(browser.locator('#composer-text').evaluate('el => [el.value, el.selectionStart, el.selectionEnd]'))
++        .to eq(['hello', 0, 5])
++      expect(browser.evaluate('window.getSelection().toString()')).to eq('hello')
++    end
++  end
++
++  it 'copies the shortcode and newline when dragging from a custom emoji into the next line', :attachment_processing do
++    Fabricate(:custom_emoji, shortcode: 'wave_cat')
++    open_composer
++
++    page.driver.with_playwright_page do |browser|
++      browser.context.grant_permissions(%w(clipboard-read clipboard-write))
++      editor = browser.locator('#composer-text + [contenteditable]')
++      browser.evaluate("navigator.clipboard.writeText('')")
++      editor.fill("before :wave_cat: after\nsecond line")
++      image = editor.locator('img[alt=":wave_cat:"]')
++      image.wait_for(state: 'visible')
++      box = image.bounding_box
++      # Start inside the leading half of the image to include the entire emoji.
++      browser.mouse.move(box['x'] + (box['width'] / 4), box['y'] + (box['height'] / 2))
++      browser.mouse.down
++      x, y = editor.evaluate(<<~JS)
++        el => {
++          const range = document.createRange();
++          range.selectNodeContents(el.lastChild);
++          range.collapse(false);
++          const rect = range.getBoundingClientRect();
++          return [rect.right, rect.top + rect.height / 2];
++        }
++      JS
++      browser.mouse.move(x, y, steps: 12)
++      browser.mouse.up
++      browser.keyboard.press('ControlOrMeta+c')
++
++      expect(browser.evaluate('navigator.clipboard.readText()')).to eq(":wave_cat: after\nsecond line")
++    end
++  end
++end

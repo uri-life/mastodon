@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0900
+Subject: [PATCH] Size custom emoji by height and intrinsic aspect ratio
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/components/account_header/styles.module.scss b/app/javascript/mastodon/components/account_header/styles.module.scss
+index 69b5e83..033ad47 100644
+--- a/app/javascript/mastodon/components/account_header/styles.module.scss
++++ b/app/javascript/mastodon/components/account_header/styles.module.scss
+@@ -71,8 +71,7 @@
+   }
+ 
+   :global(.emojione) {
+-    width: 22px;
+-    height: 22px;
++    --emoji-size: 22px;
+   }
+ }
+ 
+diff --git a/app/javascript/mastodon/components/autosuggest/styles.module.scss b/app/javascript/mastodon/components/autosuggest/styles.module.scss
+index 1c8fd87..867f55b 100644
+--- a/app/javascript/mastodon/components/autosuggest/styles.module.scss
++++ b/app/javascript/mastodon/components/autosuggest/styles.module.scss
+@@ -53,6 +53,18 @@
+   flex-shrink: 0;
+ }
+ 
++.itemIcon:has(> :global(.custom-emoji)) {
++  width: auto;
++  min-width: var(--space-8);
++  overflow: visible;
++
++  > :global(.custom-emoji) {
++    --emoji-size: 24px;
++
++    margin: 0;
++  }
++}
++
+ .itemHashUses {
+   color: var(--color-text-tertiary);
+   margin-inline-start: auto;
+diff --git a/app/javascript/mastodon/components/status/content.module.scss b/app/javascript/mastodon/components/status/content.module.scss
+index 52d11b5..e9c3d94 100644
+--- a/app/javascript/mastodon/components/status/content.module.scss
++++ b/app/javascript/mastodon/components/status/content.module.scss
+@@ -14,8 +14,9 @@
+   padding-inline: 2px;
+ 
+   :global(.emojione) {
+-    width: 1.3em;
+-    height: auto;
++    --emoji-size: 1.3em;
++    --emoji-height: auto;
++
+     margin: -3px 0 0;
+   }
+ 
+diff --git a/app/javascript/styles/mastodon/components.scss b/app/javascript/styles/mastodon/components.scss
+index 922353b..1827bfa 100644
+--- a/app/javascript/styles/mastodon/components.scss
++++ b/app/javascript/styles/mastodon/components.scss
+@@ -351,12 +351,20 @@ body > [data-popover-placement] {
+ }
+ 
+ .emojione {
++  --emoji-size: 16px;
++
+   font-size: inherit;
+   vertical-align: middle;
+   object-fit: contain;
+   margin: -0.2ex 0.15em 0.2ex;
+-  width: 16px;
+-  height: 16px;
++  width: var(--emoji-size);
++  height: var(--emoji-height, var(--emoji-size));
++
++  &:where(.custom-emoji, [rel~='emoji']) {
++    width: auto;
++    min-width: var(--emoji-size);
++    height: var(--emoji-size);
++  }
+ 
+   img {
+     width: auto;
+@@ -384,8 +392,8 @@ body > [data-popover-placement] {
+   }
+ 
+   .emojione {
+-    width: 20px;
+-    height: 20px;
++    --emoji-size: 20px;
++
+     margin: -3px 0 0;
+   }
+ 
+@@ -453,8 +461,8 @@ body > [data-popover-placement] {
+   overflow-y: auto;
+ 
+   .emojione {
+-    width: 20px;
+-    height: 20px;
++    --emoji-size: 20px;
++
+     margin: -3px 0 0;
+   }
+ 
+@@ -4263,8 +4271,8 @@ a.status-card {
+     line-height: 24px;
+ 
+     .emojione {
+-      width: 24px;
+-      height: 24px;
++      --emoji-size: 24px;
++
+       margin: -1px 0 0;
+     }
+ 
+@@ -5752,6 +5760,15 @@ noscript {
+         min-height: auto;
+         object-fit: contain;
+       }
++
++      &:has(> img.custom-emoji) {
++        width: auto;
++
++        img {
++          width: auto;
++          min-width: 16px;
++        }
++      }
+     }
+ 
+     &__count {
+diff --git a/app/javascript/styles/mastodon/emoji_picker.scss b/app/javascript/styles/mastodon/emoji_picker.scss
+index 0a784a6..aaec783 100644
+--- a/app/javascript/styles/mastodon/emoji_picker.scss
++++ b/app/javascript/styles/mastodon/emoji_picker.scss
+@@ -227,6 +227,14 @@
+   }
+ }
+ 
++.emoji-mart-emoji-custom img {
++  display: block;
++  // emoji-mart sets a square width and height inline.
++  width: auto !important;
++  min-width: 22px;
++  object-fit: contain;
++}
++
+ .emoji-mart-no-results {
+   font-size: 14px;
+   color: var(--color-text-tertiary);
+diff --git a/app/javascript/styles/mastodon/tables.scss b/app/javascript/styles/mastodon/tables.scss
+index dfd4c08..efdae5a 100644
+--- a/app/javascript/styles/mastodon/tables.scss
++++ b/app/javascript/styles/mastodon/tables.scss
+@@ -373,8 +373,7 @@ a.table-action-link {
+         margin-inline-end: 10px;
+ 
+         .emojione {
+-          width: 32px;
+-          height: 32px;
++          --emoji-size: 32px;
+         }
+       }
+ 

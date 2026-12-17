@@ -1,0 +1,2504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 01:22:50 +0900
+Subject: [PATCH] Show, describe and search custom emoji metadata
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/admin/custom_emojis_controller.rb b/app/controllers/admin/custom_emojis_controller.rb
+index 07de126..a98f398 100644
+--- a/app/controllers/admin/custom_emojis_controller.rb
++++ b/app/controllers/admin/custom_emojis_controller.rb
+@@ -78,7 +78,7 @@ module Admin
+     end
+ 
+     def filtered_custom_emojis
+-      CustomEmojiFilter.new(filter_params).results
++      CustomEmojiFilter.new(filter_params).results.preload(:translations)
+     end
+ 
+     def filter_params
+diff --git a/app/helpers/application_helper.rb b/app/helpers/application_helper.rb
+index 18faabc..90b80e5 100644
+--- a/app/helpers/application_helper.rb
++++ b/app/helpers/application_helper.rb
+@@ -161,11 +161,7 @@ module ApplicationHelper
+   end
+ 
+   def custom_emoji_tag(custom_emoji)
+-    if prefers_autoplay?
+-      image_tag(custom_emoji.image.url, class: 'emojione', alt: ":#{custom_emoji.shortcode}:")
+-    else
+-      image_tag(custom_emoji.image.url(:static), :class => 'emojione custom-emoji', :alt => ":#{custom_emoji.shortcode}", 'data-original' => full_asset_url(custom_emoji.image.url), 'data-static' => full_asset_url(custom_emoji.image.url(:static)))
+-    end
++    prerender_custom_emojis(h(":#{custom_emoji.shortcode}:"), [custom_emoji])
+   end
+ 
+   def opengraph(property, content)
+diff --git a/app/helpers/formatting_helper.rb b/app/helpers/formatting_helper.rb
+index 68aad4f..be26191 100644
+--- a/app/helpers/formatting_helper.rb
++++ b/app/helpers/formatting_helper.rb
+@@ -6,7 +6,7 @@ module FormattingHelper
+     margin: -.2ex .15em .2ex;
+     object-fit: contain;
+     vertical-align: middle;
+-    width: 1.1em;
++    width: auto;
+   CSS
+ 
+   def html_aware_format(text, local, options = {})
+diff --git a/app/javascript/entrypoints/public.tsx b/app/javascript/entrypoints/public.tsx
+index f3bb1d5..c621dc6 100644
+--- a/app/javascript/entrypoints/public.tsx
++++ b/app/javascript/entrypoints/public.tsx
+@@ -14,6 +14,7 @@ import { on } from 'delegated-events';
+ import { throttle } from 'lodash';
+ 
+ import { determineEmojiMode } from '@/mastodon/features/emoji/mode';
++import { observeEmojiOutline } from '@/mastodon/features/emoji/outline';
+ import { updateHtmlWithEmoji } from '@/mastodon/features/emoji/render';
+ import type { InitialState } from '@/mastodon/initial_state';
+ import loadKeyboardExtensions from '@/mastodon/load_keyboard_extensions';
+@@ -92,6 +93,13 @@ async function loaded() {
+       emojiStyle = stateEmojiStyle;
+     }
+   }
++  for (const image of document.querySelectorAll<HTMLImageElement>(
++    'img[data-emoji-brightness]',
++  )) {
++    if (image.dataset.emojiSized)
++      image.style.aspectRatio = image.dataset.emojiSized;
++    observeEmojiOutline(image);
++  }
+   const emojiMode = determineEmojiMode(emojiStyle);
+   const darkTheme = isDarkMode();
+   for (const element of document.querySelectorAll('.emojify')) {
+diff --git a/app/javascript/mastodon/components/autosuggest/items.tsx b/app/javascript/mastodon/components/autosuggest/items.tsx
+index f2fb8f9..5909e08 100644
+--- a/app/javascript/mastodon/components/autosuggest/items.tsx
++++ b/app/javascript/mastodon/components/autosuggest/items.tsx
+@@ -4,6 +4,7 @@ import classNames from 'classnames';
+ 
+ import { SealCheckIcon } from '@phosphor-icons/react';
+ 
++import { customEmojiText } from '@/mastodon/features/emoji/custom';
+ import { selectPlainAccount } from '@/mastodon/selectors/accounts';
+ import { useAppSelector } from '@/mastodon/store';
+ import { urlToDomain } from '@/mastodon/utils/links';
+@@ -84,13 +85,20 @@ const AutosuggestAccount: React.FC<{ id: string }> = ({ id }) => {
+ 
+ const AutosuggestEmoji: React.FC<EmojiSuggestion> = ({ id, native }) => {
+   const colons = `:${id}:`;
++  const emoji = useAppSelector((state) =>
++    native ? undefined : state.emojis.custom[id],
++  );
++  const name = emoji && customEmojiText(emoji).name;
+   return (
+     <>
+       <span className={classes.itemIcon}>
+         <Emoji code={native ?? colons} />
+       </span>
+ 
+-      <span>{colons}</span>
++      <span aria-hidden={!!emoji}>
++        {name && <bdi>{name} </bdi>}
++        {colons}
++      </span>
+     </>
+   );
+ };
+diff --git a/app/javascript/mastodon/components/emoji/custom_image.test.tsx b/app/javascript/mastodon/components/emoji/custom_image.test.tsx
+new file mode 100644
+index 0000000..f3e4909
+--- /dev/null
++++ b/app/javascript/mastodon/components/emoji/custom_image.test.tsx
+@@ -0,0 +1,64 @@
++import { customEmojiFactory } from '@/testing/factories';
++import { render, fireEvent, screen } from '@/testing/rendering';
++
++import { AnimateEmojiContext } from './context';
++import { CustomEmojiImage } from './custom_image';
++
++const dispatch = vi.hoisted(() => vi.fn());
++vi.mock('@/mastodon/store', () => ({ useAppDispatch: () => dispatch }));
++
++const emoji = customEmojiFactory({
++  shortcode: 'wave',
++  display_name: 'Greeting',
++  alt_text: 'Waving kitten',
++  url: '/wave.gif',
++  static_url: '/wave.png',
++  width: 240,
++  height: 80,
++  brightness: 'dark',
++});
++
++describe('CustomEmojiImage', () => {
++  beforeEach(() => {
++    dispatch.mockClear();
++  });
++
++  it('keeps the shortcode for copying, reserves the ratio and opens details from the keyboard', () => {
++    render(<CustomEmojiImage emoji={emoji} details />);
++    const image = screen.getByRole('button', { name: 'Waving kitten' });
++    expect(image.getAttribute('alt')).toBe(':wave:');
++    expect(image.getAttribute('aria-description')).toBe('');
++    expect(image.getAttribute('aria-haspopup')).toBe('dialog');
++    expect(image.getAttribute('width')).toBe('240');
++    expect(image.getAttribute('height')).toBe('80');
++    expect(image.dataset.emojiBrightness).toBe('dark');
++    expect(image.getAttribute('src')).toBe('/wave.png');
++    fireEvent.keyDown(image, { key: 'a' });
++    expect(dispatch).not.toHaveBeenCalled();
++    fireEvent.keyDown(image, { key: 'Enter' });
++    expect(dispatch).toHaveBeenCalledExactlyOnceWith({
++      type: 'MODAL_OPEN',
++      payload: { modalType: 'CUSTOM_EMOJI', modalProps: { emoji } },
++    });
++  });
++
++  it('leaves buttons in control of their own activation and falls back to the static image on errors', () => {
++    const onClick = vi.fn();
++    render(
++      <button type='button' onClick={onClick}>
++        <AnimateEmojiContext.Provider value>
++          <CustomEmojiImage emoji={{ ...emoji, height: null }} details />
++        </AnimateEmojiContext.Provider>
++      </button>,
++    );
++    const image = screen.getByRole('img', { name: 'Waving kitten' });
++    expect(image.getAttribute('src')).toBe('/wave.gif');
++    expect(image.hasAttribute('width')).toBe(false);
++    expect(image.hasAttribute('tabindex')).toBe(false);
++    fireEvent.error(image);
++    expect(image.getAttribute('src')).toBe('/wave.png');
++    fireEvent.click(image);
++    expect(onClick).toHaveBeenCalledOnce();
++    expect(dispatch).not.toHaveBeenCalled();
++  });
++});
+diff --git a/app/javascript/mastodon/components/emoji/custom_image.tsx b/app/javascript/mastodon/components/emoji/custom_image.tsx
+new file mode 100644
+index 0000000..16a92f0
+--- /dev/null
++++ b/app/javascript/mastodon/components/emoji/custom_image.tsx
+@@ -0,0 +1,90 @@
++import { useCallback, useContext } from 'react';
++
++import { openModal } from '@/mastodon/actions/modal';
++import {
++  customEmojiDimensions,
++  customEmojiText,
++} from '@/mastodon/features/emoji/custom';
++import { observeEmojiOutline } from '@/mastodon/features/emoji/outline';
++import type { CustomEmojiRenderFields } from '@/mastodon/features/emoji/types';
++import { useToggle } from '@/mastodon/hooks/useToggle';
++import { useAppDispatch } from '@/mastodon/store';
++
++import { AnimateEmojiContext } from './context';
++
++export const CustomEmojiImage = ({
++  emoji,
++  details = false,
++}: {
++  emoji: CustomEmojiRenderFields;
++  details?: boolean;
++}) => {
++  const animate = useContext(AnimateEmojiContext);
++  const [error, { onTrue: handleError }] = useToggle();
++  const dispatch = useAppDispatch();
++  const { code, spoken, name } = customEmojiText(emoji);
++  const dimensions = customEmojiDimensions(emoji);
++
++  const attach = useCallback(
++    (image: HTMLImageElement | null) => {
++      if (!image) return;
++      // Keep the visual tooltip out of the accessible description. Otherwise
++      // some screen readers repeat the name and the shortcode after the label.
++      image.setAttribute('aria-description', '');
++      const unobserve = observeEmojiOutline(image);
++      // A link, reaction or suggestion must keep its own activation and tab stop.
++      if (
++        !details ||
++        image.parentElement?.closest(
++          'a, button, [role="button"], [role="option"], [role="menuitem"], [contenteditable]',
++        )
++      )
++        return unobserve;
++      image.setAttribute('role', 'button');
++      image.setAttribute('aria-haspopup', 'dialog');
++      image.tabIndex = 0;
++      const open = (event: MouseEvent | KeyboardEvent) => {
++        if (
++          event instanceof KeyboardEvent &&
++          event.key !== 'Enter' &&
++          event.key !== ' '
++        )
++          return;
++        if (event instanceof MouseEvent && !window.getSelection()?.isCollapsed)
++          return;
++        event.stopPropagation();
++        event.preventDefault();
++        dispatch(
++          openModal({ modalType: 'CUSTOM_EMOJI', modalProps: { emoji } }),
++        );
++      };
++      image.addEventListener('click', open);
++      image.addEventListener('keydown', open);
++      return () => {
++        unobserve?.();
++        image.removeEventListener('click', open);
++        image.removeEventListener('keydown', open);
++        image.removeAttribute('role');
++        image.removeAttribute('aria-haspopup');
++        image.removeAttribute('tabindex');
++      };
++    },
++    [details, dispatch, emoji],
++  );
++
++  return (
++    <img
++      ref={attach}
++      src={animate && !error ? emoji.url : emoji.static_url}
++      alt={code}
++      aria-label={spoken}
++      title={name ? name + ' ' + code : code}
++      data-emoji-brightness={emoji.brightness}
++      data-emoji-sized={dimensions ? true : undefined}
++      {...dimensions}
++      className='emojione custom-emoji'
++      loading='lazy'
++      onError={handleError}
++    />
++  );
++};
+diff --git a/app/javascript/mastodon/components/emoji/index.tsx b/app/javascript/mastodon/components/emoji/index.tsx
+index f541a2a..91918d8 100644
+--- a/app/javascript/mastodon/components/emoji/index.tsx
++++ b/app/javascript/mastodon/components/emoji/index.tsx
+@@ -13,15 +13,15 @@ import {
+   unicodeHexToUrl,
+ } from '@/mastodon/features/emoji/normalize';
+ import {
+-  isStateLoaded,
+   loadEmojiDataToState,
+   shouldRenderImage,
+   stringToEmojiState,
+   tokenizeText,
+ } from '@/mastodon/features/emoji/render';
+-import { useToggle } from '@/mastodon/hooks/useToggle';
++import type { EmojiLoadedState } from '@/mastodon/features/emoji/types';
+ 
+-import { AnimateEmojiContext, CustomEmojiContext } from './context';
++import { CustomEmojiContext } from './context';
++import { CustomEmojiImage } from './custom_image';
+ 
+ interface EmojiProps {
+   code: string;
+@@ -35,62 +35,61 @@ export const Emoji: FC<EmojiProps> = ({
+   showLoading = true,
+ }) => {
+   const customEmoji = useContext(CustomEmojiContext);
+-
+-  // First, set the emoji state based on the input code.
+-  const [state, setState] = useState(() =>
+-    stringToEmojiState(code, customEmoji),
++  const state = stringToEmojiState(code, customEmoji);
++  const fallback = showFallback ? code : null;
++  if (!state) return fallback;
++  if (state.type === EMOJI_TYPE_CUSTOM) {
++    return <CustomEmojiImage key={state.data.url} emoji={state.data} details />;
++  }
++  return (
++    <UnicodeEmoji
++      key={state.code}
++      code={state.code}
++      fallback={fallback}
++      showLoading={showLoading}
++    />
+   );
++};
+ 
+-  // If we don't have data, then load emoji data asynchronously.
++// Only Unicode emoji need an asynchronous lookup. Keep custom images in sync
++// with the metadata from the current post, profile or reaction on each render.
++const UnicodeEmoji = ({
++  code,
++  fallback,
++  showLoading,
++}: {
++  code: string;
++  fallback: string | null;
++  showLoading: boolean;
++}) => {
+   const appState = useEmojiAppState();
++  const [state, setState] = useState<EmojiLoadedState | null>();
+   useEffect(() => {
+-    if (state !== null) {
+-      void loadEmojiDataToState(state, appState.currentLocale).then(setState);
+-    }
+-  }, [appState.currentLocale, state]);
+-
+-  const animate = useContext(AnimateEmojiContext);
+-
+-  const [error, { onTrue: handleError }] = useToggle();
+-
+-  const fallback = showFallback ? code : null;
+-
+-  // If the code is invalid or we otherwise know it's not valid, show the fallback.
+-  if (!state) {
+-    return fallback;
+-  }
+-
+-  if (!isStateLoaded(state)) {
+-    if (showLoading) {
+-      return <span className='emojione emoji-loading' title={code} />;
++    let active = true;
++    void loadEmojiDataToState(
++      { code, type: EMOJI_TYPE_UNICODE },
++      appState.currentLocale,
++    ).then((result) => {
++      if (active) setState(result);
++    });
++    return () => {
++      active = false;
++    };
++  }, [appState.currentLocale, code]);
++
++  if (state?.type !== EMOJI_TYPE_UNICODE) {
++    if (showLoading && state === undefined) {
++      return (
++        <span
++          className='emojione emoji-loading'
++          title={fallback ?? undefined}
++        />
++      );
+     }
+     return fallback;
+   }
+-
+-  const inversionClass =
+-    state.type === EMOJI_TYPE_UNICODE &&
+-    emojiToInversionClassName(state.data.unicode);
+-
+-  if (!shouldRenderImage(state, appState.mode)) {
+-    if (state.type === EMOJI_TYPE_UNICODE) {
+-      return state.data.unicode;
+-    }
+-    return code;
+-  }
+-
+-  if (state.type === EMOJI_TYPE_CUSTOM) {
+-    const shortcode = `:${state.code}:`;
+-    return (
+-      <img
+-        src={animate && !error ? state.data.url : state.data.static_url}
+-        alt={shortcode}
+-        title={shortcode}
+-        className='emojione custom-emoji'
+-        loading='lazy'
+-        onError={handleError}
+-      />
+-    );
+-  }
++  if (!shouldRenderImage(state, appState.mode)) return state.data.unicode;
++  const inversionClass = emojiToInversionClassName(state.data.unicode);
+ 
+   const src = unicodeHexToUrl({
+     unicodeHex: state.code,
+diff --git a/app/javascript/mastodon/components/emoji/picker.module.scss b/app/javascript/mastodon/components/emoji/picker.module.scss
+index 79101a8..8772ad9 100644
+--- a/app/javascript/mastodon/components/emoji/picker.module.scss
++++ b/app/javascript/mastodon/components/emoji/picker.module.scss
+@@ -22,6 +22,18 @@ div.emojiRoot {
+   }
+ }
+ 
++.inspect {
++  display: flex;
++  align-items: center;
++  gap: var(--space-2);
++  padding: var(--space-3);
++  border-top: 1px solid var(--color-border-primary);
++  max-width: 280px;
++  font-size: 13px;
++  line-height: 1.35;
++  cursor: pointer;
++}
++
+ .modifiers {
+   position: absolute;
+   inset-block-start: 66px;
+diff --git a/app/javascript/mastodon/components/emoji/picker.tsx b/app/javascript/mastodon/components/emoji/picker.tsx
+index 0341f8d..02f4897 100644
+--- a/app/javascript/mastodon/components/emoji/picker.tsx
++++ b/app/javascript/mastodon/components/emoji/picker.tsx
+@@ -17,6 +17,7 @@ import { SmileyIcon } from '@phosphor-icons/react';
+ import type { EmojiData, EmojiSkin } from 'emoji-mart';
+ 
+ import { emojiUse } from '@/mastodon/actions/emojis';
++import { openModal } from '@/mastodon/actions/modal';
+ import { changeSetting } from '@/mastodon/actions/settings';
+ import { IconButton } from '@/mastodon/components/button';
+ import { CircularProgress } from '@/mastodon/components/circular_progress';
+@@ -27,6 +28,7 @@ import {
+ import { MenuCard } from '@/mastodon/components/menu/card';
+ import type { PopoverChildProps } from '@/mastodon/components/popover';
+ import { Popover } from '@/mastodon/components/popover';
++import { useCustomEmojis } from '@/mastodon/hooks/useCustomEmojis';
+ import { useToggle } from '@/mastodon/hooks/useToggle';
+ import { useAppDispatch, useAppSelector } from '@/mastodon/store';
+ 
+@@ -160,8 +162,25 @@ export const EmojiDropdown: React.FC<
+   );
+ 
+   const dispatch = useAppDispatch();
++  const custom = useCustomEmojis();
++  const [inspect, { onToggle: toggleInspect }] = useToggle();
+   const handleEmojiPick = useCallback(
+     (rawEmoji: EmojiData, event: React.MouseEvent<HTMLInputElement>) => {
++      if (
++        inspect &&
++        !('native' in rawEmoji) &&
++        rawEmoji.id &&
++        Object.hasOwn(custom, rawEmoji.id)
++      ) {
++        onClose();
++        dispatch(
++          openModal({
++            modalType: 'CUSTOM_EMOJI',
++            modalProps: { emoji: custom[rawEmoji.id] },
++          }),
++        );
++        return;
++      }
+       const emoji = {
+         ...rawEmoji,
+         native: 'native' in rawEmoji ? rawEmoji.native : `:${rawEmoji.id}:`,
+@@ -173,7 +192,7 @@ export const EmojiDropdown: React.FC<
+       dispatch(emojiUse(emoji));
+       onPick(emoji);
+     },
+-    [dispatch, onPick, onClose],
++    [dispatch, onPick, onClose, inspect, custom],
+   );
+ 
+   // Close modifier window if it's not clicked in.
+@@ -245,6 +264,15 @@ export const EmojiDropdown: React.FC<
+           emojiTooltip
+         />
+ 
++        {Object.keys(custom).length > 0 && (
++          <label className={classes.inspect}>
++            <input type='checkbox' checked={inspect} onChange={toggleInspect} />
++            <FormattedMessage
++              id='custom_emoji.inspect'
++              defaultMessage='Show details when selecting a custom emoji'
++            />
++          </label>
++        )}
+         <div className={classes.modifiers}>
+           <Emoji emoji='fist' size={22} skin={skinTone} onClick={onTrue} />
+           <div
+diff --git a/app/javascript/mastodon/components/status/hooks.ts b/app/javascript/mastodon/components/status/hooks.ts
+index c909687..82f7016 100644
+--- a/app/javascript/mastodon/components/status/hooks.ts
++++ b/app/javascript/mastodon/components/status/hooks.ts
+@@ -23,6 +23,7 @@ import { statusInteraction } from '@/mastodon/actions/interactions_typed';
+ import { openModal } from '@/mastodon/actions/modal';
+ import { initMuteModal } from '@/mastodon/actions/mutes';
+ import { toggleStatusSpoilers } from '@/mastodon/actions/statuses';
++import { spokenEmojiText } from '@/mastodon/features/emoji/custom';
+ import { useRelationship } from '@/mastodon/hooks/useRelationship';
+ import { useExpandedStatus, useStatus } from '@/mastodon/hooks/useStatus';
+ import { useIdentity } from '@/mastodon/identity_context';
+@@ -470,8 +471,8 @@ export function useTextForScreenReader({
+       isQuote ? intl.formatMessage(screenReaderMessages.quote_noun) : undefined,
+       displayName.length === 0
+         ? status.account.acct.split('@')[0]
+-        : displayName,
+-      contentText,
++        : spokenEmojiText(displayName, status.account.emojis, intl.locale),
++      spokenEmojiText(contentText ?? '', status.emojis, intl.locale),
+       status.quote
+         ? intl.formatMessage(screenReaderMessages.contains_quote)
+         : undefined,
+diff --git a/app/javascript/mastodon/features/announcements/reactions.tsx b/app/javascript/mastodon/features/announcements/reactions.tsx
+index fdea023..ca3dabf 100644
+--- a/app/javascript/mastodon/features/announcements/reactions.tsx
++++ b/app/javascript/mastodon/features/announcements/reactions.tsx
+@@ -10,6 +10,7 @@ import { addReaction, removeReaction } from '@/mastodon/actions/announcements';
+ import type { ApiAnnouncementReactionJSON } from '@/mastodon/api_types/announcements';
+ import { AnimatedNumber } from '@/mastodon/components/animated_number';
+ import { Emoji } from '@/mastodon/components/emoji';
++import { CustomEmojiImage } from '@/mastodon/components/emoji/custom_image';
+ import type { OnEmojiPick } from '@/mastodon/components/emoji/picker';
+ import {
+   EmojiPickerButton,
+@@ -84,6 +85,15 @@ const Reaction: FC<{
+     }
+   }, [dispatch, id, reaction.me, reaction.name]);
+ 
++  const custom =
++    reaction.custom_emoji ??
++    (reaction.url && reaction.static_url
++      ? {
++          shortcode: reaction.name,
++          url: reaction.url,
++          static_url: reaction.static_url,
++        }
++      : undefined);
+   const code = isUnicodeEmoji(reaction.name)
+     ? reaction.name
+     : `:${reaction.name}:`;
+@@ -97,7 +107,11 @@ const Reaction: FC<{
+       style={style}
+     >
+       <span className='reactions-bar__item__emoji'>
+-        <Emoji code={code} />
++        {custom ? (
++          <CustomEmojiImage key={custom.url} emoji={custom} />
++        ) : (
++          <Emoji code={code} />
++        )}
+       </span>
+       <span className='reactions-bar__item__count'>
+         <AnimatedNumber value={reaction.count} />
+diff --git a/app/javascript/mastodon/features/emoji/custom.test.ts b/app/javascript/mastodon/features/emoji/custom.test.ts
+new file mode 100644
+index 0000000..30b5d9a
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/custom.test.ts
+@@ -0,0 +1,105 @@
++import { customEmojiFactory } from '@/testing/factories';
++
++import {
++  customEmojiDimensions,
++  customEmojiSearchTerms,
++  customEmojiText,
++  spokenEmojiText,
++} from './custom';
++
++const emoji = customEmojiFactory({
++  shortcode: 'cat_wave',
++  display_name: 'Hello',
++  alt_text: 'A cat waving',
++  localizations: {
++    'zh-Hant-TW': { display_name: 'TW name' },
++    'zh-Hant': { alt_text: 'Hant alt' },
++    zh: { display_name: 'Chinese', alt_text: 'Chinese alt' },
++    ko: { display_name: '인사하는 고양이' },
++    ja: { display_name: '手を振る猫', alt_text: 'Japanese alt' },
++  },
++  keywords: ['hello', '안녕', 'two words', 'cat, dog'],
++  creators: ['Artist'],
++});
++
++describe('custom emoji metadata', () => {
++  it('selects translations independently from the exact tag and its parents', () => {
++    expect(customEmojiText(emoji, 'zh_hant_TW')).toMatchObject({
++      name: 'TW name',
++      alt: 'Hant alt',
++      spoken: 'Hant alt',
++    });
++    expect(customEmojiText(emoji, 'ko-KR')).toMatchObject({
++      name: '인사하는 고양이',
++      alt: 'A cat waving',
++      spoken: '인사하는 고양이',
++    });
++  });
++
++  it('never chooses a sibling language', () => {
++    const cn = { 'zh-CN': { display_name: 'CN name', alt_text: 'CN alt' } };
++    expect(
++      customEmojiText({ ...emoji, localizations: cn }, 'zh-TW'),
++    ).toMatchObject({ name: 'Hello', alt: 'A cat waving' });
++    expect(
++      customEmojiText(
++        { ...emoji, localizations: { ...emoji.localizations, ...cn } },
++        'zh-TW',
++      ),
++    ).toMatchObject({ name: 'Chinese', alt: 'Chinese alt' });
++  });
++
++  it.each([
++    ['그림', '이름', 'Alt', 'Name', '그림'],
++    ['', '이름', 'Alt', 'Name', '이름'],
++    ['', '', 'Alt', 'Name', 'Alt'],
++    ['', '', '', 'Name', 'Name'],
++    ['', '', '', '', ':cat_wave:'],
++  ])(
++    'speaks exactly one label for %s / %s / %s / %s',
++    (alt, name, alt_text, display_name, spoken) => {
++      const item = {
++        ...emoji,
++        alt_text,
++        display_name,
++        localizations: { ko: { display_name: name, alt_text: alt } },
++      };
++      expect(customEmojiText(item, 'ko').code).toBe(':cat_wave:');
++      expect(
++        spokenEmojiText('🐱 :cat_wave: :hello: :cat_wave:', [item], 'ko'),
++      ).toBe(['🐱', spoken, ':hello:', spoken].join(' '));
++    },
++  );
++
++  it('indexes names from every language and treats phrases as single keywords', () => {
++    const expected = [
++      'cat_wave',
++      'Hello',
++      'TW name',
++      'Chinese',
++      '인사하는 고양이',
++      '手を振る猫',
++      'hello',
++      '안녕',
++      'two words',
++      'cat, dog',
++    ];
++    expect(customEmojiSearchTerms(emoji).toSorted()).toEqual(
++      expected.toSorted(),
++    );
++  });
++
++  it('reserves the original aspect ratio only for known size pairs', () => {
++    expect(customEmojiDimensions({ ...emoji, width: 240, height: 80 })).toEqual(
++      { width: 240, height: 80 },
++    );
++    for (const height of [undefined, null, 0, -1]) {
++      expect(
++        customEmojiDimensions({ ...emoji, width: 240, height }),
++      ).toBeUndefined();
++      expect(
++        customEmojiDimensions({ ...emoji, width: height, height: 240 }),
++      ).toBeUndefined();
++    }
++  });
++});
+diff --git a/app/javascript/mastodon/features/emoji/custom.ts b/app/javascript/mastodon/features/emoji/custom.ts
+new file mode 100644
+index 0000000..4055728
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/custom.ts
+@@ -0,0 +1,71 @@
++import type { CustomEmojiRenderFields } from './types';
++import { anyEmojiRegex } from './utils';
++
++// The UI language can be more specific than the Unicode emoji dataset.
++export function customEmojiText(
++  emoji: CustomEmojiRenderFields,
++  locale = document.documentElement.lang,
++) {
++  const { localizations, display_name, alt_text, shortcode } = emoji;
++  const text = (value?: string) => (value === '' ? undefined : value);
++  let name: string | undefined;
++  let alt: string | undefined;
++  let tag = locale.replaceAll('_', '-');
++  while (localizations && tag && !(name && alt)) {
++    const key = Object.hasOwn(localizations, tag)
++      ? tag
++      : Object.keys(localizations).find(
++          (key) => key.toLowerCase() === tag.toLowerCase(),
++        );
++    const translation = key ? localizations[key] : undefined;
++    name ??= text(translation?.display_name);
++    alt ??= text(translation?.alt_text);
++    tag = tag.slice(0, Math.max(0, tag.lastIndexOf('-')));
++  }
++
++  const code = ':' + shortcode + ':';
++  return {
++    code,
++    name: name ?? text(display_name),
++    alt: alt ?? text(alt_text),
++    spoken: alt ?? name ?? text(alt_text) ?? text(display_name) ?? code,
++  };
++}
++
++export function spokenEmojiText(
++  text: string,
++  emojis: CustomEmojiRenderFields[],
++  locale: string,
++) {
++  if (!emojis.length || !text.includes(':')) return text;
++  const labels = new Map(
++    emojis.map((emoji) => {
++      const { code, spoken } = customEmojiText(emoji, locale);
++      return [code, spoken];
++    }),
++  );
++  return text.replace(anyEmojiRegex(), (code) => labels.get(code) ?? code);
++}
++
++export function customEmojiDimensions({
++  width,
++  height,
++}: CustomEmojiRenderFields) {
++  if (width && height && width > 0 && height > 0) return { width, height };
++  return undefined;
++}
++
++export function customEmojiSearchTerms(emoji: CustomEmojiRenderFields) {
++  return [
++    ...new Set(
++      [
++        emoji.shortcode,
++        emoji.display_name,
++        ...Object.values(emoji.localizations ?? {}).map(
++          (item) => item.display_name,
++        ),
++        ...(emoji.keywords ?? []),
++      ].filter((value): value is string => !!value),
++    ),
++  ];
++}
+diff --git a/app/javascript/mastodon/features/emoji/database.ts b/app/javascript/mastodon/features/emoji/database.ts
+index 14a7254..b314804 100644
+--- a/app/javascript/mastodon/features/emoji/database.ts
++++ b/app/javascript/mastodon/features/emoji/database.ts
+@@ -50,7 +50,11 @@ export async function rawSearch(query: string, locale: Locale, prefix = true) {
+     : IDBKeyRange.only(query);
+   const [unicodeResults, customResults, shortcodeResults] = await Promise.all([
+     db.getAllFromIndex(locale, 'tokens', range),
+-    db.getAllFromIndex('custom', 'tokens', range),
++    db.getAllFromIndex(
++      'custom',
++      'tokens',
++      prefix ? IDBKeyRange.bound(query, query + '\uffff') : range,
++    ),
+     db.getAllFromIndex('shortcodes', 'shortcodes', range),
+   ]);
+   return {
+@@ -60,55 +64,78 @@ export async function rawSearch(query: string, locale: Locale, prefix = true) {
+   };
+ }
+ 
+-export async function putEmojiData(emojis: CompactEmoji[], locale: Locale) {
+-  loadedLocales.add(locale);
++export async function putEmojiData(
++  emojis: CompactEmoji[],
++  locale: Locale,
++  version?: string,
++) {
+   const db = await loadDB();
+-  const trx = db.transaction(locale, 'readwrite');
+-  await trx.store.clear();
+   const segmenter = localeToSegmenter(locale);
+-  await Promise.all(
+-    emojis
+-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+-      .map((emoji) => trx.store.put(transformEmojiData(emoji, segmenter))),
+-  );
++  const rows = emojis
++    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
++    .map((emoji) => transformEmojiData(emoji, segmenter));
++
++  const trx = db.transaction([locale, 'etags'], 'readwrite');
++  const store = trx.objectStore(locale);
++  await store.clear();
++  await Promise.all(rows.map((row) => store.put(row)));
++  if (version !== undefined)
++    await trx.objectStore('etags').put(version, locale);
+   await trx.done;
++  loadedLocales.add(locale);
+ }
+ 
+ export async function putCustomEmojiData({
+   emojis,
+   clear = false,
++  etag,
+ }: {
+   emojis: ApiCustomEmojiJSON[];
+   clear?: boolean;
++  etag?: string | null;
+ }) {
+   const db = await loadDB();
+-  const trx = db.transaction('custom', 'readwrite');
++  const rows = emojis.map((emoji) => {
++    if (typeof emoji.shortcode !== 'string' || !emoji.shortcode)
++      throw new TypeError('Invalid custom emoji shortcode');
++    return transformCustomEmojiData(emoji);
++  });
++  // A failed write must not leave a new ETag pointing at stale metadata.
++  const trx = db.transaction(['custom', 'etags'], 'readwrite');
++  const store = trx.objectStore('custom');
+ 
+   // When importing from the API, clear everything first.
+   if (clear) {
+-    await trx.store.clear();
++    await store.clear();
+     log('Cleared existing custom emojis in database');
+   }
+ 
+-  await Promise.all(
+-    emojis.map((emoji) => trx.store.put(transformCustomEmojiData(emoji))),
+-  );
++  await Promise.all(rows.map((row) => store.put(row)));
++  if (etag !== undefined)
++    await trx.objectStore('etags').put(etag ?? '', 'custom');
+   await trx.done;
+ 
+   log('Imported %d custom emojis into database', emojis.length);
+ }
+ 
+-export async function putLegacyShortcodes(shortcodes: ShortcodesDataset) {
++export async function putLegacyShortcodes(
++  shortcodes: ShortcodesDataset,
++  version?: string,
++) {
+   const db = await loadDB();
+-  const trx = db.transaction('shortcodes', 'readwrite');
++  const trx = db.transaction(['shortcodes', 'etags'], 'readwrite');
++  const store = trx.objectStore('shortcodes');
++  if (version !== undefined) await store.clear();
+   await Promise.all(
+     Object.entries(shortcodes).map(([hexcode, codes]) =>
+-      trx.store.put({
++      store.put({
+         hexcode,
+         shortcodes: Array.isArray(codes) ? codes : [codes],
+       }),
+     ),
+   );
++  if (version !== undefined)
++    await trx.objectStore('etags').put(version, 'shortcodes');
+   await trx.done;
+ }
+ 
+@@ -118,11 +145,6 @@ export async function loadCacheValue(key: CacheKey) {
+   return value;
+ }
+ 
+-export async function putCacheValue(key: CacheKey, value: string) {
+-  const db = await loadDB();
+-  await db.put('etags', value, key);
+-}
+-
+ export async function clearCache(key: CacheKey) {
+   const db = await loadDB();
+   await db.delete('etags', key);
+@@ -191,7 +213,7 @@ export async function loadCustomEmojiKeys(
+ export async function loadAllCustomEmoji() {
+   const db = await loadDB();
+   const cacheValue = await db.get('etags', 'custom');
+-  if (!cacheValue) {
++  if (cacheValue === undefined) {
+     return null;
+   }
+   return db.getAll('custom');
+@@ -238,7 +260,7 @@ async function toLoadedLocale(localeString: string) {
+   if (!loadedLocales.has(locale)) {
+     log('Locale %s not loaded, importing...', locale);
+     await importEmojiData(locale);
+-    return locale;
++    loadedLocales.add(locale);
+   }
+   return locale;
+ }
+diff --git a/app/javascript/mastodon/features/emoji/details.module.scss b/app/javascript/mastodon/features/emoji/details.module.scss
+new file mode 100644
+index 0000000..5dd1b6a
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/details.module.scss
+@@ -0,0 +1,56 @@
++@use '@/styles/mastodon/mixins';
++
++.modal {
++  display: flex;
++  flex-direction: column;
++  max-height: calc(100dvh - var(--space-8));
++}
++
++.body {
++  overflow-wrap: anywhere;
++  overscroll-behavior: contain;
++}
++
++.preview {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: var(--space-3);
++  text-align: center;
++  border-radius: var(--radius-4);
++  padding: var(--space-4);
++  background: var(--color-bg-secondary);
++
++  :global(.emojione) {
++    --emoji-size: 72px;
++
++    max-width: 100%;
++    margin: 0;
++  }
++}
++
++.fields {
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-3);
++  margin: 0;
++
++  dt {
++    @include mixins.type-meta;
++
++    color: var(--color-text-secondary);
++  }
++
++  dd {
++    margin: var(--space-1) 0 0;
++    white-space: pre-wrap;
++  }
++
++  ul {
++    display: flex;
++    flex-wrap: wrap;
++    gap: var(--space-1) var(--space-3);
++    list-style: none;
++    padding: 0;
++  }
++}
+diff --git a/app/javascript/mastodon/features/emoji/details.tsx b/app/javascript/mastodon/features/emoji/details.tsx
+new file mode 100644
+index 0000000..058ae14
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/details.tsx
+@@ -0,0 +1,130 @@
++import type { ReactNode } from 'react';
++
++import { defineMessages, useIntl } from 'react-intl';
++
++import { CopySimpleIcon } from '@phosphor-icons/react';
++
++import { CopyButton } from '@/mastodon/components/copy_button';
++import { AnimateEmojiProvider } from '@/mastodon/components/emoji/context';
++import { CustomEmojiImage } from '@/mastodon/components/emoji/custom_image';
++import {
++  ModalShell,
++  ModalTitle,
++  ModalBody,
++  ModalActions,
++} from '@/mastodon/components/modal_shell/redesign';
++
++import { customEmojiText } from './custom';
++import classes from './details.module.scss';
++import type { CustomEmojiRenderFields } from './types';
++
++const messages = defineMessages({
++  title: { id: 'custom_emoji.title', defaultMessage: 'Emoji details' },
++  name: { id: 'custom_emoji.name', defaultMessage: 'Display name' },
++  alt: { id: 'custom_emoji.alt', defaultMessage: 'Alternative text' },
++  keywords: { id: 'custom_emoji.keywords', defaultMessage: 'Search terms' },
++  creators: { id: 'custom_emoji.creators', defaultMessage: 'Creators' },
++  source: { id: 'custom_emoji.source', defaultMessage: 'Source' },
++  links: { id: 'custom_emoji.links', defaultMessage: 'Related links' },
++  copyright: { id: 'custom_emoji.copyright', defaultMessage: 'Copyright' },
++  credit: { id: 'custom_emoji.credit', defaultMessage: 'Credit' },
++  license: { id: 'custom_emoji.license', defaultMessage: 'License' },
++  terms: { id: 'custom_emoji.terms', defaultMessage: 'Usage information' },
++  permission: {
++    id: 'custom_emoji.permission',
++    defaultMessage: 'Copying to another server',
++  },
++  allow: { id: 'custom_emoji.allow', defaultMessage: 'Allowed' },
++  deny: { id: 'custom_emoji.deny', defaultMessage: 'Not allowed' },
++  conditional: {
++    id: 'custom_emoji.conditional',
++    defaultMessage: 'Subject to conditions',
++  },
++  unspecified: {
++    id: 'custom_emoji.unspecified',
++    defaultMessage: 'Unspecified',
++  },
++  copy: { id: 'custom_emoji.copy', defaultMessage: 'Copy shortcode' },
++});
++
++function link(url: string) {
++  if (!/^https?:\/\//i.test(url)) return url;
++  return (
++    <a
++      href={url}
++      className='link'
++      target='_blank'
++      rel='nofollow noopener noreferrer ugc'
++    >
++      {url}
++    </a>
++  );
++}
++
++export const EmojiDetails = ({
++  emoji,
++  onClose,
++}: {
++  emoji: CustomEmojiRenderFields;
++  onClose: () => void;
++}) => {
++  const intl = useIntl();
++  const { code, name, alt } = customEmojiText(emoji, intl.locale);
++  const field = (key: keyof typeof messages, value: ReactNode) =>
++    value ? (
++      <div>
++        <dt>{intl.formatMessage(messages[key])}</dt>
++        <dd dir='auto'>{value}</dd>
++      </div>
++    ) : null;
++  const list = (items?: string[], format?: (item: string) => ReactNode) =>
++    items?.length ? (
++      <ul>
++        {items.map((item) => (
++          <li key={item} dir='auto'>
++            {format ? format(item) : item}
++          </li>
++        ))}
++      </ul>
++    ) : null;
++  const policy = emoji.copy_permission ?? 'unspecified';
++  return (
++    <ModalShell maxWidth={480} className={classes.modal}>
++      <ModalTitle onClose={onClose}>
++        {intl.formatMessage(messages.title)}
++      </ModalTitle>
++      <ModalBody className={classes.body}>
++        <AnimateEmojiProvider className={classes.preview}>
++          <CustomEmojiImage emoji={emoji} />
++          <code>{code}</code>
++        </AnimateEmojiProvider>
++        <dl className={classes.fields}>
++          {field('name', name)}
++          {field('alt', alt)}
++          {field('keywords', list(emoji.keywords))}
++          {field('creators', list(emoji.creators))}
++          {field('source', emoji.source_url && link(emoji.source_url))}
++          {field('links', list(emoji.related_links, link))}
++          {field('copyright', emoji.copyright_notice)}
++          {field('credit', emoji.credit_text)}
++          {field(
++            'license',
++            (emoji.license_url ?? emoji.license_text) && (
++              <>
++                {emoji.license_url && <div>{link(emoji.license_url)}</div>}
++                {emoji.license_text}
++              </>
++            ),
++          )}
++          {field('terms', emoji.usage_info)}
++          {field('permission', intl.formatMessage(messages[policy]))}
++        </dl>
++      </ModalBody>
++      <ModalActions align='right'>
++        <CopyButton value={code} leadingIcon={CopySimpleIcon}>
++          {intl.formatMessage(messages.copy)}
++        </CopyButton>
++      </ModalActions>
++    </ModalShell>
++  );
++};
+diff --git a/app/javascript/mastodon/features/emoji/emoji_picker.tsx b/app/javascript/mastodon/features/emoji/emoji_picker.tsx
+index 2092a2f..68f5d6b 100644
+--- a/app/javascript/mastodon/features/emoji/emoji_picker.tsx
++++ b/app/javascript/mastodon/features/emoji/emoji_picker.tsx
+@@ -1,14 +1,18 @@
+ import type { FC } from 'react';
++import { useLayoutEffect, useRef } from 'react';
+ 
+ import type { EmojiProps, PickerProps } from 'emoji-mart';
+ import EmojiRaw from 'emoji-mart/dist-es/components/emoji/nimble-emoji';
+ import PickerRaw from 'emoji-mart/dist-es/components/picker/nimble-picker';
+ 
++import { useCustomEmojis } from '@/mastodon/hooks/useCustomEmojis';
+ import { assetHost } from '@/mastodon/utils/config';
+ 
+ import { EMOJI_MODE_NATIVE } from './constants';
++import { customEmojiDimensions, customEmojiText } from './custom';
+ import EmojiData from './emoji_data.json';
+ import { useEmojiAppState } from './mode';
++import { observeEmojiOutline } from './outline';
+ import { usePickerEmojis } from './picker';
+ 
+ const backgroundImageFnDefault = () => `${assetHost}/emoji/sheet_16_0.png`;
+@@ -24,19 +28,77 @@ export const Picker: FC<PickerProps> = ({
+   const { mode } = useEmojiAppState();
+   const { categories, emojis } = usePickerEmojis();
+ 
++  const custom = useCustomEmojis();
++  const root = useRef<HTMLDivElement>(null);
++
++  // emoji-mart owns the lazy images and creates new list items for searches.
++  // It accepts search keywords but has no custom image renderer.
++  useLayoutEffect(() => {
++    if (!root.current) return;
++    const cleanups = new Map<HTMLImageElement, () => void>();
++    const images = (node: Node) =>
++      node instanceof HTMLImageElement
++        ? [node]
++        : node instanceof Element
++          ? node.querySelectorAll<HTMLImageElement>(
++              '.emoji-mart-emoji-custom img',
++            )
++          : [];
++    const remove = (node: Node) => {
++      for (const image of images(node)) {
++        cleanups.get(image)?.();
++        cleanups.delete(image);
++      }
++    };
++    const update = (node: Node) => {
++      for (const image of images(node)) {
++        const button = image.parentElement;
++        if (!button) continue;
++        const id = button.dataset.shortcode ?? button.title;
++        const emoji = custom[id];
++        if (!Object.hasOwn(custom, id) || !emoji) continue;
++        const { spoken, code, name } = customEmojiText(emoji);
++        button.dataset.shortcode = id;
++        button.setAttribute('aria-label', spoken);
++        button.setAttribute('aria-description', '');
++        button.title = name ? name + ' ' + code : code;
++        image.alt = '';
++        const size = customEmojiDimensions(emoji);
++        image.style.aspectRatio = size ? `${size.width} / ${size.height}` : '';
++        image.dataset.emojiBrightness = emoji.brightness ?? 'unspecified';
++        const cleanup = observeEmojiOutline(image);
++        if (cleanup) cleanups.set(image, cleanup);
++      }
++    };
++    update(root.current);
++    const observer = new MutationObserver((records) => {
++      for (const record of records) {
++        record.removedNodes.forEach(remove);
++        record.addedNodes.forEach(update);
++      }
++    });
++    observer.observe(root.current, { childList: true, subtree: true });
++    return () => {
++      observer.disconnect();
++      for (const cleanup of cleanups.values()) cleanup();
++    };
++  }, [custom]);
++
+   return (
+-    <PickerRaw
+-      data={EmojiData}
+-      custom={emojis}
+-      include={categories}
+-      set={set}
+-      sheetSize={sheetSize}
+-      sheetColumns={sheetColumns}
+-      sheetRows={sheetRows}
+-      native={mode === EMOJI_MODE_NATIVE}
+-      backgroundImageFn={backgroundImageFn}
+-      {...props}
+-    />
++    <div ref={root}>
++      <PickerRaw
++        data={EmojiData}
++        custom={emojis}
++        include={categories}
++        set={set}
++        sheetSize={sheetSize}
++        sheetColumns={sheetColumns}
++        sheetRows={sheetRows}
++        native={mode === EMOJI_MODE_NATIVE}
++        backgroundImageFn={backgroundImageFn}
++        {...props}
++      />
++    </div>
+   );
+ };
+ 
+diff --git a/app/javascript/mastodon/features/emoji/loader.test.ts b/app/javascript/mastodon/features/emoji/loader.test.ts
+new file mode 100644
+index 0000000..494b9a8
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/loader.test.ts
+@@ -0,0 +1,84 @@
++import { IDBFactory } from 'fake-indexeddb';
++
++import { unicodeEmojiFactory, customEmojiFactory } from '@/testing/factories';
++
++import {
++  loadCacheValue,
++  testClear,
++  testGet,
++  putCustomEmojiData,
++} from './database';
++import {
++  importEmojiData,
++  importLegacyShortcodes,
++  importCustomEmojiData,
++} from './loader';
++
++describe('emoji data imports', () => {
++  afterEach(() => {
++    vi.restoreAllMocks();
++    testClear();
++    indexedDB = new IDBFactory();
++  });
++
++  it('retries an interrupted locale import without losing custom emoji', async () => {
++    const { db } = await testGet();
++    const emoji = unicodeEmojiFactory({ shortcodes: [] });
++    await putCustomEmojiData({
++      emojis: [customEmojiFactory()],
++      etag: 'custom-list',
++    });
++    const fetch = vi
++      .spyOn(window, 'fetch')
++      .mockResolvedValueOnce(Response.json([emoji]))
++      .mockResolvedValueOnce(new Response('{'));
++
++    await expect(importEmojiData('ko')).rejects.toThrow(SyntaxError);
++    expect(await loadCacheValue('ko')).toBeUndefined();
++    expect(await db.count('ko')).toBe(0);
++    fetch
++      .mockResolvedValueOnce(Response.json([emoji]))
++      .mockResolvedValueOnce(Response.json({ test: 'cat' }));
++    await importEmojiData('ko');
++    expect(await db.get('ko', 'test')).toMatchObject({ shortcodes: ['cat'] });
++    expect(await loadCacheValue('custom')).toBe('custom-list');
++    expect(await db.count('custom')).toBe(1);
++    await importEmojiData('ko');
++    expect(fetch).toHaveBeenCalledTimes(4);
++  });
++
++  it.each([{ keywords: [3] }, { shortcode: null }])(
++    'retains the previous custom emoji and tag on invalid data %j',
++    async (change) => {
++      const { db } = await testGet();
++      const current = customEmojiFactory();
++      await putCustomEmojiData({ emojis: [current], etag: 'before' });
++      vi.spyOn(window, 'fetch').mockResolvedValueOnce(
++        Response.json([{ ...current, ...change }], {
++          headers: { ETag: 'after' },
++        }),
++      );
++
++      await expect(importCustomEmojiData()).rejects.toThrow();
++      expect(await db.get('custom', current.shortcode)).toEqual(current);
++      expect(await loadCacheValue('custom')).toBe('before');
++    },
++  );
++
++  it('only publishes the legacy shortcode cache after writing the data', async () => {
++    const { db } = await testGet();
++    const fetch = vi
++      .spyOn(window, 'fetch')
++      .mockResolvedValueOnce(new Response('{'));
++    await expect(importLegacyShortcodes()).rejects.toThrow(SyntaxError);
++    expect(await loadCacheValue('shortcodes')).toBeUndefined();
++    fetch.mockResolvedValueOnce(Response.json({ test: 'cat' }));
++    await importLegacyShortcodes();
++    expect(await db.get('shortcodes', 'test')).toEqual({
++      hexcode: 'test',
++      shortcodes: ['cat'],
++    });
++    await importLegacyShortcodes();
++    expect(fetch).toHaveBeenCalledTimes(2);
++  });
++});
+diff --git a/app/javascript/mastodon/features/emoji/loader.ts b/app/javascript/mastodon/features/emoji/loader.ts
+index 727314c..f8942d2 100644
+--- a/app/javascript/mastodon/features/emoji/loader.ts
++++ b/app/javascript/mastodon/features/emoji/loader.ts
+@@ -6,11 +6,10 @@ import { onceAsyncByArgs } from '@/mastodon/utils/promises';
+ import {
+   putEmojiData,
+   putCustomEmojiData,
+-  putCacheValue,
+   putLegacyShortcodes,
+   loadCacheValue,
+ } from './database';
+-import { toSupportedLocale, toValidCacheKey } from './locale';
++import { toSupportedLocale } from './locale';
+ import type { CustomEmojiData } from './types';
+ import { emojiLogger } from './utils';
+ 
+@@ -31,30 +30,19 @@ async function importEmojiDataImpl(locale: Locale, shortcodes: boolean) {
+     shortcodes ? ' and shortcodes' : '',
+   );
+ 
+-  let emojis = await fetchIfNotLoaded<CompactEmoji[]>({
+-    key: locale,
+-    path: localeToEmojiPath(locale),
+-  });
+-  if (!emojis) {
+-    return;
+-  }
+-
+-  const shortcodesData: ShortcodesDataset[] = [];
+-  if (shortcodes) {
+-    const shortcodesResponse = await fetchIfNotLoaded<ShortcodesDataset>({
+-      key: `${locale}-shortcodes`,
+-      path: localeToShortcodesPath(locale),
+-    });
+-    if (shortcodesResponse) {
+-      shortcodesData.push(shortcodesResponse);
+-    } else {
+-      throw new Error(`No shortcodes data found for locale ${locale}`);
+-    }
+-  }
+-
+-  emojis = joinShortcodes(emojis, shortcodesData);
+-
+-  await putEmojiData(emojis, locale);
++  // The worker and the first visible post can load the same language.
++  // Publish one version for both files only when their rows are committed.
++  const path = localeToEmojiPath(locale);
++  const codes = shortcodes ? localeToShortcodesPath(locale) : undefined;
++  const version = JSON.stringify([path, codes]);
++  if ((await loadCacheValue(locale)) === version) return;
++
++  const [data, names] = await Promise.all([
++    fetchDataset<CompactEmoji[]>(path),
++    codes && fetchDataset<ShortcodesDataset>(codes),
++  ]);
++  const emojis = joinShortcodes(data, names ? [names] : []);
++  await putEmojiData(emojis, locale, version);
+   return emojis;
+ }
+ 
+@@ -69,15 +57,8 @@ export async function importCustomEmojiData() {
+   }
+ 
+   const etag = response.headers.get('ETag');
+-  if (etag) {
+-    log('Custom emoji data fetched successfully, storing etag %s', etag);
+-    await putCacheValue('custom', etag);
+-  } else {
+-    log('No etag found in response for custom emoji data');
+-  }
+-
+   const emojis = (await response.json()) as CustomEmojiData[];
+-  await putCustomEmojiData({ emojis, clear: true });
++  await putCustomEmojiData({ emojis, clear: true, etag });
+   return emojis;
+ }
+ 
+@@ -91,14 +72,10 @@ export async function importLegacyShortcodes() {
+   if (!path) {
+     throw new Error('IAMCAL shortcodes path not found');
+   }
+-  const shortcodesData = await fetchIfNotLoaded<ShortcodesDataset>({
+-    key: 'shortcodes',
+-    path,
+-  });
+-  if (!shortcodesData) {
+-    return;
+-  }
+-  await putLegacyShortcodes(shortcodesData);
++  const version = JSON.stringify([path]);
++  if ((await loadCacheValue('shortcodes')) === version) return;
++  const shortcodesData = await fetchDataset<ShortcodesDataset>(path);
++  await putLegacyShortcodes(shortcodesData, version);
+   return Object.keys(shortcodesData);
+ }
+ 
+@@ -136,31 +113,10 @@ function localeToShortcodesPath(locale: Locale) {
+   return path;
+ }
+ 
+-async function fetchIfNotLoaded<ResultType extends object[] | object>({
+-  key: rawKey,
+-  path,
+-}: {
+-  key: string;
+-  path: string;
+-}): Promise<ResultType | null> {
+-  const key = toValidCacheKey(rawKey);
+-
+-  const value = await loadCacheValue(key);
+-
+-  if (value === path) {
+-    log('data for %s already loaded, skipping fetch', key);
+-    return null;
+-  }
+-
++async function fetchDataset<T>(path: string) {
+   const response = await fetchAndCheckEtag({ path });
+-  if (!response) {
+-    return null;
+-  }
+-
+-  log('data for %s fetched successfully, storing etag', key);
+-  await putCacheValue(key, path);
+-
+-  return (await response.json()) as ResultType;
++  if (!response) throw new Error(`Missing emoji data for ${path}`);
++  return (await response.json()) as T;
+ }
+ 
+ async function fetchAndCheckEtag({
+diff --git a/app/javascript/mastodon/features/emoji/normalize.ts b/app/javascript/mastodon/features/emoji/normalize.ts
+index 29c0dd1..14c6b73 100644
+--- a/app/javascript/mastodon/features/emoji/normalize.ts
++++ b/app/javascript/mastodon/features/emoji/normalize.ts
+@@ -14,6 +14,7 @@ import {
+   EMOJIS_REQUIRING_INVERSION_IN_DARK_MODE,
+   EMOJI_MIN_TOKEN_LENGTH,
+ } from './constants';
++import { customEmojiSearchTerms } from './custom';
+ import { localeToSegmenter } from './locale';
+ import type {
+   CustomEmojiData,
+@@ -90,18 +91,17 @@ export function transformEmojiData(
+   return res;
+ }
+ 
++const customSegmenter = localeToSegmenter('en');
++
+ export function transformCustomEmojiData(
+   emoji: ApiCustomEmojiJSON,
+ ): CustomEmojiData {
+-  const tokens = extractTokens(emoji.shortcode, localeToSegmenter('en'));
+-  if (!tokens.includes(emoji.shortcode)) {
+-    tokens.unshift(emoji.shortcode);
++  const tokens = new Set<string>();
++  for (const term of customEmojiSearchTerms(emoji)) {
++    tokens.add(term.toLowerCase());
++    for (const token of extractTokens(term, customSegmenter)) tokens.add(token);
+   }
+-
+-  return {
+-    ...emoji,
+-    tokens,
+-  };
++  return { ...emoji, tokens: [...tokens] };
+ }
+ 
+ export function skinHexcodeToEmoji(
+@@ -190,10 +190,12 @@ export function cleanExtraEmojis(extraEmojis?: CustomEmojiMapArg | null) {
+   if (!Array.isArray(extraEmojis) && !isList(extraEmojis)) {
+     return extraEmojis;
+   }
+-  const emojis: ExtraCustomEmojiMap = {};
+-  const emojiArray = isList(extraEmojis) ? extraEmojis.toJS() : extraEmojis;
++  const emojis: ExtraCustomEmojiMap = Object.create(
++    null,
++  ) as ExtraCustomEmojiMap;
++  const emojiArray = isList(extraEmojis) ? extraEmojis.toArray() : extraEmojis;
+   for (const emoji of emojiArray) {
+-    emojis[emoji.shortcode] = emoji;
++    emojis[emoji.shortcode] = 'toObject' in emoji ? emoji.toObject() : emoji;
+   }
+ 
+   return emojis;
+diff --git a/app/javascript/mastodon/features/emoji/outline.test.ts b/app/javascript/mastodon/features/emoji/outline.test.ts
+new file mode 100644
+index 0000000..8dbde50
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/outline.test.ts
+@@ -0,0 +1,84 @@
++import { observeEmojiOutline } from './outline';
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  document.body.replaceChildren();
++});
++
++it('shares outlines by height and density and keeps each sample grid within browser limits', () => {
++  const screen = new EventTarget();
++  vi.stubGlobal('matchMedia', () => screen);
++  vi.stubGlobal('devicePixelRatio', 1);
++  const resize = vi.fn<(image: HTMLImageElement, height: number) => void>();
++  const unobserve = vi.fn();
++  vi.stubGlobal(
++    'ResizeObserver',
++    class {
++      constructor(callback: ResizeObserverCallback) {
++        resize.mockImplementation((target, height) => {
++          callback(
++            [
++              {
++                target,
++                contentRect: new DOMRect(0, 0, target.width, height),
++                borderBoxSize: [],
++                contentBoxSize: [],
++                devicePixelContentBoxSize: [],
++              },
++            ],
++            this,
++          );
++        });
++      }
++      observe = vi.fn();
++      disconnect = vi.fn();
++      unobserve = unobserve;
++    },
++  );
++
++  const create = (width: number, brightness = 'dark') => {
++    const image = new Image(width, 20);
++    image.dataset.emojiBrightness = brightness;
++    document.body.appendChild(image);
++    const release = observeEmojiOutline(image);
++    resize(image, 20);
++    return { image, release };
++  };
++
++  const tall = create(10);
++  const wide = create(40);
++  const filters = () => document.querySelectorAll('filter');
++  const grids = () => document.querySelectorAll('feConvolveMatrix');
++  expect(filters()).toHaveLength(1);
++  expect(tall.image.style.getPropertyValue('--emoji-outline')).toBe(
++    wide.image.style.getPropertyValue('--emoji-outline'),
++  );
++  expect(grids()[0]?.getAttribute('kernelUnitLength')).toBe('1');
++  expect(document.querySelector('feFlood')?.getAttribute('flood-color')).toBe(
++    'white',
++  );
++  expect(
++    create(20, 'neutral').image.style.getPropertyValue('--emoji-outline'),
++  ).toBe('');
++
++  vi.stubGlobal('devicePixelRatio', 2);
++  screen.dispatchEvent(new Event('change'));
++  resize(tall.image, 10);
++  expect(filters()).toHaveLength(1);
++  expect(grids()[0]?.getAttribute('kernelUnitLength')).toBe('0.5');
++
++  resize(wide.image, 64);
++  const large = filters()[1]?.querySelectorAll('feConvolveMatrix') ?? [];
++  expect(large).toHaveLength(2);
++  for (const grid of large) {
++    expect(Number(grid.getAttribute('order'))).toBeLessThanOrEqual(15);
++    expect(grid.getAttribute('kernelUnitLength')).toBe('0.5');
++  }
++  create(20, 'light');
++  expect(document.querySelector('feFlood[flood-color="black"]')).not.toBeNull();
++  expect(
++    document.querySelector('feMergeNode[in="SourceGraphic"]'),
++  ).not.toBeNull();
++  tall.release?.();
++  expect(unobserve).toHaveBeenCalledWith(tall.image);
++});
+diff --git a/app/javascript/mastodon/features/emoji/outline.ts b/app/javascript/mastodon/features/emoji/outline.ts
+new file mode 100644
+index 0000000..eb326d1
+--- /dev/null
++++ b/app/javascript/mastodon/features/emoji/outline.ts
+@@ -0,0 +1,138 @@
++// Dilate the alpha channel with a circular kernel. A square morphology filter
++// gives sharp corners, and a blur alone makes thin lines translucent.
++const ns = 'http://www.w3.org/2000/svg';
++
++function svgNode(name: string, attributes: Record<string, string | number>) {
++  const node = document.createElementNS(ns, name);
++  for (const [key, value] of Object.entries(attributes)) {
++    node.setAttribute(key, String(value));
++  }
++  return node;
++}
++
++let filters: SVGElement | undefined;
++
++function outlineFilter(height: number, light: boolean) {
++  const id = `emoji-outline-${light ? 'black' : 'white'}-${height}-${window.devicePixelRatio}`;
++  if (document.getElementById(id)) return id;
++
++  // CSS scales the image and outline together to 90%. Each side takes 5%
++  // of the final height, regardless of the width of the image.
++  // Keep odd kernels at most 15 × 15. Chromium drops 17 × 17. Stack disks at
++  // large sizes or high zoom so their radii still add up to the same edge.
++  const passes = Math.ceil(height / (18 * 7));
++  const radius = height / 18 / passes;
++  const half = Math.ceil(radius);
++  const kernel = [];
++  for (let y = -half; y <= half; y++) {
++    for (let x = -half; x <= half; x++) {
++      kernel.push(
++        Math.max(0, Math.min(1, radius + 1 - Math.hypot(x, y))).toFixed(3),
++      );
++    }
++  }
++  const filter = svgNode('filter', { id, x: '-100%', width: '300%' });
++  const merge = svgNode('feMerge', {});
++  merge.append(
++    svgNode('feMergeNode', {}),
++    svgNode('feMergeNode', { in: 'SourceGraphic' }),
++  );
++  // Suppress the faint fringe of the resampled source before spreading
++  // its alpha. The visible original bypasses this mask entirely.
++  filter.append(
++    svgNode('feComposite', {
++      in: 'SourceAlpha',
++      in2: 'SourceAlpha',
++      operator: 'in',
++      result: 'mask',
++    }),
++  );
++  const matrix = kernel.join(' ');
++  for (let pass = 0; pass < passes; pass++) {
++    filter.append(
++      svgNode('feConvolveMatrix', {
++        in: pass === 0 ? 'mask' : 'outline',
++        order: half * 2 + 1,
++        kernelMatrix: matrix,
++        // Space samples one device pixel apart even in browsers that
++        // default to CSS pixels. Avoid saturating partially covered edges.
++        kernelUnitLength: 1 / window.devicePixelRatio,
++        edgeMode: 'none',
++        divisor: radius + 0.5,
++        result: 'outline',
++      }),
++    );
++  }
++  filter.append(
++    svgNode('feFlood', { 'flood-color': light ? 'black' : 'white' }),
++    svgNode('feComposite', { operator: 'in', in2: 'outline' }),
++    merge,
++  );
++  if (!filters?.isConnected) {
++    filters = svgNode('svg', { width: 0, height: 0, 'aria-hidden': 'true' });
++    filters.style.position = 'absolute';
++    document.body.append(filters);
++  }
++  filters.append(filter);
++  return id;
++}
++
++function setEmojiOutline(image: HTMLImageElement, height: number) {
++  const brightness = image.dataset.emojiBrightness;
++  if (height <= 0 || (brightness !== 'light' && brightness !== 'dark')) return;
++  const id = outlineFilter(height, brightness === 'light');
++  image.style.setProperty('--emoji-outline', 'url(#' + id + ')');
++}
++
++let sizes: ResizeObserver | undefined;
++
++// Zoom and changes of monitor can change the pixel ratio without resizing
++// any CSS boxes. Re-measure the live images once at the new resolution.
++function watchPixelRatio(observer: ResizeObserver) {
++  const query = window.matchMedia(
++    '(resolution: ' + String(window.devicePixelRatio) + 'dppx)',
++  );
++  query.addEventListener(
++    'change',
++    () => {
++      observer.disconnect();
++      filters?.replaceChildren();
++      for (const image of document.querySelectorAll(
++        'img[data-emoji-brightness="dark"], img[data-emoji-brightness="light"]',
++      )) {
++        observer.observe(image);
++      }
++      watchPixelRatio(observer);
++    },
++    { once: true },
++  );
++}
++
++function createObserver() {
++  const observer = new ResizeObserver((entries) => {
++    // A convolution samples device pixels. Use the untransformed content
++    // box here so a change of monitor or browser zoom preserves the weight.
++    for (const { target, contentRect } of entries) {
++      if (target instanceof HTMLImageElement) {
++        const height = Math.round(contentRect.height * window.devicePixelRatio);
++        setEmojiOutline(target, height);
++      }
++    }
++  });
++  watchPixelRatio(observer);
++  return observer;
++}
++
++// A single observer covers responsive text, zoom and all aspect ratios.
++// Keep the filter on the live image so every animation frame is outlined.
++export function observeEmojiOutline(image: HTMLImageElement | null) {
++  if (
++    !image ||
++    !['light', 'dark'].includes(image.dataset.emojiBrightness ?? '') ||
++    typeof ResizeObserver === 'undefined'
++  )
++    return;
++  sizes ??= createObserver();
++  sizes.observe(image);
++  return () => sizes?.unobserve(image);
++}
+diff --git a/app/javascript/mastodon/features/emoji/picker.ts b/app/javascript/mastodon/features/emoji/picker.ts
+index f638c91..e016523 100644
+--- a/app/javascript/mastodon/features/emoji/picker.ts
++++ b/app/javascript/mastodon/features/emoji/picker.ts
+@@ -7,6 +7,7 @@ import {
+ } from '@/mastodon/store/typed_functions';
+ import { createLimitedCache } from '@/mastodon/utils/cache';
+ 
++import { customEmojiSearchTerms } from './custom';
+ import { search } from './search';
+ import { emojiLogger } from './utils';
+ 
+@@ -106,6 +107,7 @@ const selectPickerData = createAppSelector(
+         id: shortcode,
+         custom: true,
+         short_names: [shortcode],
++        keywords: customEmojiSearchTerms(emoji),
+         imageUrl: autoPlayGif ? emoji.url : emoji.static_url,
+         customCategory: categoryMap.get(shortcode),
+       } as CustomEmoji);
+diff --git a/app/javascript/mastodon/features/emoji/render.test.ts b/app/javascript/mastodon/features/emoji/render.test.ts
+index a668f33..8a49601 100644
+--- a/app/javascript/mastodon/features/emoji/render.test.ts
++++ b/app/javascript/mastodon/features/emoji/render.test.ts
+@@ -159,6 +159,31 @@ describe('updateHtmlWithEmoji', () => {
+     expect(element.textContent).toBe('😊');
+   });
+ 
++  test('preserves existing markup and localized attributes containing emoji', async () => {
++    const element = document.createElement('div');
++    const image = document.createElement('img');
++    image.alt = ':wave:';
++    image.title = 'Cat 🐱 <cat>';
++    image.setAttribute('aria-label', 'Hello 👋');
++    const text = document.createElement('strong');
++    text.textContent = '🐱';
++    element.append(image, text);
++    vi.spyOn(db, 'loadLegacyShortcodesByShortcode').mockResolvedValueOnce(
++      undefined,
++    );
++    const lookup = vi
++      .spyOn(db, 'loadEmojiByHexcode')
++      .mockResolvedValueOnce(unicodeEmojiFactory());
++
++    await updateHtmlWithEmoji({ ...defaultOptions, element });
++
++    expect(lookup).toHaveBeenCalledOnce();
++    expect(element.firstChild).toBe(image);
++    expect(image.title).toBe('Cat 🐱 <cat>');
++    expect(image.getAttribute('aria-label')).toBe('Hello 👋');
++    expect(text.querySelector('img')).not.toBeNull();
++  });
++
+   test('does not try to load custom emojis', async () => {
+     const element = document.createElement('div');
+     element.textContent = ':smile:';
+diff --git a/app/javascript/mastodon/features/emoji/render.ts b/app/javascript/mastodon/features/emoji/render.ts
+index e5ac5bc..a6a8a30 100644
+--- a/app/javascript/mastodon/features/emoji/render.ts
++++ b/app/javascript/mastodon/features/emoji/render.ts
+@@ -85,7 +85,7 @@ export function stringToEmojiState(
+ 
+   if (isCustomEmoji(code)) {
+     const shortCode = code.slice(1, -1);
+-    if (customEmoji[shortCode]) {
++    if (Object.hasOwn(customEmoji, shortCode) && customEmoji[shortCode]) {
+       return {
+         type: EMOJI_TYPE_CUSTOM,
+         code: shortCode,
+@@ -114,49 +114,53 @@ export async function updateHtmlWithEmoji({
+     return;
+   }
+ 
+-  const tokens = tokenizeText(element.innerHTML);
+-  const newChildren: (string | Element)[] = [];
+-  for (const token of tokens) {
+-    if (typeof token === 'string') {
+-      newChildren.push(token);
++  // Only replace text. Localized image attributes can contain Unicode emoji
++  // and must never be parsed as markup or replaced by another image.
++  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
++  const nodes: Text[] = [];
++  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
++  for (const node of nodes) {
++    const tokens = tokenizeText(node.data);
++    if (
++      !tokens.some(
++        (token) =>
++          typeof token !== 'string' && token.type === EMOJI_TYPE_UNICODE,
++      )
++    )
+       continue;
+-    }
++    const children: (string | Element)[] = [];
++    for (const token of tokens) {
++      if (typeof token === 'string' || token.type === EMOJI_TYPE_CUSTOM) {
++        children.push(typeof token === 'string' ? token : token.code);
++        continue;
++      }
+ 
+-    const state = await loadEmojiDataToState(token, locale);
+-    // Ignore custom emoji if we encounter them.
+-    if (!state || state.type === EMOJI_TYPE_CUSTOM) {
+-      newChildren.push(token.code);
+-      continue;
+-    }
++      const state = await loadEmojiDataToState(token, locale);
++      if (
++        state?.type !== EMOJI_TYPE_UNICODE ||
++        !shouldRenderImage(state, mode)
++      ) {
++        children.push(
++          state?.type === EMOJI_TYPE_UNICODE ? state.data.unicode : token.code,
++        );
++        continue;
++      }
+ 
+-    if (!shouldRenderImage(state, mode)) {
+-      newChildren.push(state.data.unicode);
+-      continue;
++      const img = document.createElement('img');
++      img.src = unicodeHexToUrl({
++        assetHost,
++        darkTheme,
++        unicodeHex: state.data.hexcode,
++      });
++      img.alt = state.data.unicode;
++      img.title = state.data.label;
++      img.classList.add('emojione');
++      const inversionClass = emojiToInversionClassName(state.data.unicode);
++      if (inversionClass) img.classList.add(inversionClass);
++      children.push(img);
+     }
+-
+-    const img = document.createElement('img');
+-    img.src = unicodeHexToUrl({
+-      assetHost,
+-      darkTheme,
+-      unicodeHex: state.data.hexcode,
+-    });
+-    img.alt = state.data.unicode;
+-    img.title = state.data.label;
+-    img.classList.add('emojione');
+-
+-    const inversionClass = emojiToInversionClassName(state.data.unicode);
+-    if (inversionClass) {
+-      img.classList.add(inversionClass);
+-    }
+-
+-    newChildren.push(img);
++    node.replaceWith(...children);
+   }
+-
+-  element.innerHTML = newChildren.reduce<string>(
+-    (prev, curr) =>
+-      typeof curr === 'string' ? prev + curr : prev + curr.outerHTML,
+-    '',
+-  );
+ }
+ 
+ /**
+diff --git a/app/javascript/mastodon/features/emoji/search.test.ts b/app/javascript/mastodon/features/emoji/search.test.ts
+index affbf4a..1441f23 100644
+--- a/app/javascript/mastodon/features/emoji/search.test.ts
++++ b/app/javascript/mastodon/features/emoji/search.test.ts
+@@ -3,6 +3,7 @@ import type { CompactEmoji } from 'emojibase';
+ import { unicodeEmojiFactory, customEmojiFactory } from '@/testing/factories';
+ 
+ import {
++  loadCacheValue,
+   putEmojiData,
+   putCustomEmojiData,
+   putLegacyShortcodes,
+@@ -67,6 +68,69 @@ describe('search', () => {
+     );
+   });
+ 
++  test('finds every display name and shared keyword without indexing other fields', async () => {
++    const emoji = customEmojiFactory({
++      shortcode: 'cat_wave',
++      display_name: 'Feline greeting',
++      keywords: ['hello', '안녕'],
++      alt_text: 'BlindOnly',
++      localizations: {
++        ko: {
++          display_name: '인사하는 고양이',
++          alt_text: 'InvisibleTranslated',
++        },
++        ja: { display_name: '手を振る猫' },
++      },
++      creators: ['PrivateArtistOnly'],
++      usage_info: 'OtherText',
++    });
++    await putCustomEmojiData({ emojis: [emoji], clear: true, etag: 'first' });
++    await putEmojiData([], 'ko');
++    for (const locale of ['ko', 'en']) {
++      for (const query of [
++        'cat_wave',
++        'Feline greeting',
++        '인사하는 고양이',
++        '手を振る猫',
++        'hello',
++        '안녕',
++      ]) {
++        await expect(
++          search({ query, locale, limit: 5 }),
++          query,
++        ).resolves.toEqual([
++          expect.objectContaining({ shortcode: 'cat_wave' }),
++        ]);
++      }
++      for (const query of [
++        'BlindOnly',
++        'InvisibleTranslated',
++        'PrivateArtistOnly',
++        'OtherText',
++        'BlindOnly hello',
++        'Feline absentword greeting',
++      ]) {
++        await expect(search({ query, locale }), query).resolves.toEqual([]);
++      }
++    }
++    expect(await loadCacheValue('custom')).toBe('first');
++    await putCustomEmojiData({
++      emojis: [{ ...emoji, localizations: {}, keywords: [] }],
++      clear: true,
++      etag: 'second',
++    });
++    expect(await loadCacheValue('custom')).toBe('second');
++    await expect(search({ query: 'hello', locale: 'ko' })).resolves.toEqual([]);
++    await expect(
++      search({ query: '手を振る猫', locale: 'ko' }),
++    ).resolves.toEqual([]);
++    await putCustomEmojiData({ emojis: [], clear: true, etag: null });
++    expect(await loadCacheValue('custom')).toBe('');
++    await expect(search({ query: 'cat_wave', locale: 'ko' })).resolves.toEqual(
++      [],
++    );
++  });
++
+   test('custom results', async () => {
+     await putCustomEmojiData({
+       emojis: [customEmojiFactory({ shortcode: 'party_custom' })],
+diff --git a/app/javascript/mastodon/features/emoji/search.ts b/app/javascript/mastodon/features/emoji/search.ts
+index 140cd4b..3a7fc58 100644
+--- a/app/javascript/mastodon/features/emoji/search.ts
++++ b/app/javascript/mastodon/features/emoji/search.ts
+@@ -71,13 +71,12 @@ export async function search({
+   // Get the locale, and extract tokens from the query.
+   const locale = toSupportedLocale(localeString);
+   const segmenter = localeToSegmenter(locale);
+-  const query = rawQuery.toLowerCase();
++  const query = rawQuery.trim().toLowerCase();
+   const queryTokens = extractTokens(query, segmenter);
+ 
+-  if (queryTokens.length === 0) {
+-    log('no tokens extracted from query "%s"', query);
+-    return [];
+-  }
++  if (!query) return [];
++  // A single character can be a complete custom name or search term.
++  if (queryTokens.length === 0) queryTokens.push(query);
+   const lastToken = queryTokens.at(-1);
+   if (!lastToken) {
+     throw new Error('Missing tokens from query');
+@@ -162,8 +161,8 @@ export async function search({
+   }
+ 
+   // Iterate over all maps, getting a combined score for emojis that exist in all results.
+-  const allEmojiIds = resultArrays.reduce((prev, map) => {
+-    if (prev.size === 0) {
++  const allEmojiIds = resultArrays.reduce((prev, map, index) => {
++    if (index === 0) {
+       return new Set(map.keys());
+     }
+     return new Set(map.keys()).intersection(prev);
+@@ -189,7 +188,7 @@ export async function search({
+   const mixedResults = Array.from(finalMap.values());
+ 
+   // If there are no results, try a cursor-based custom emoji search instead.
+-  if (mixedResults.length === 0 || mixedResults.length < limit) {
++  if (!limit || mixedResults.length < limit) {
+     signal?.throwIfAborted();
+     const customEmojisFound = await fullCustomSearch(query, allEmojiIds);
+     signal?.throwIfAborted();
+@@ -396,7 +395,11 @@ async function fullCustomSearch(query: string, existing = new Set<string>()) {
+     lastKey = keys.at(-1) ?? null;
+ 
+     for (const key of keys) {
+-      if (!foundEmojis.has(key) && !existing.has(key) && key.includes(query)) {
++      if (
++        !foundEmojis.has(key) &&
++        !existing.has(key) &&
++        key.toLowerCase().includes(query)
++      ) {
+         foundEmojis.add(key);
+       }
+     }
+diff --git a/app/javascript/mastodon/features/emoji/types.ts b/app/javascript/mastodon/features/emoji/types.ts
+index 6d729c9..b0af96c 100644
+--- a/app/javascript/mastodon/features/emoji/types.ts
++++ b/app/javascript/mastodon/features/emoji/types.ts
+@@ -47,10 +47,12 @@ export interface UnicodeEmojiData extends Omit<
+ }
+ export type AnyEmojiData = CustomEmojiData | UnicodeEmojiData;
+ 
+-type CustomEmojiRenderFields = Pick<
+-  CustomEmojiData,
+-  'shortcode' | 'static_url' | 'url'
+->;
++export type CustomEmojiRenderFields = Omit<
++  ApiCustomEmojiJSON,
++  'visible_in_picker'
++> & {
++  visible_in_picker?: boolean;
++};
+ 
+ export interface EmojiStateUnicode {
+   type: typeof EMOJI_TYPE_UNICODE;
+@@ -73,12 +75,9 @@ export type CustomEmojiMapArg =
+   | ExtraCustomEmojiMap
+   | ImmutableList<CustomEmoji>
+   | CustomEmoji[]
+-  | Pick<ApiCustomEmojiJSON, 'shortcode' | 'static_url' | 'url'>[];
++  | CustomEmojiRenderFields[];
+ 
+-export type ExtraCustomEmojiMap = Record<
+-  string,
+-  Pick<CustomEmojiData, 'shortcode' | 'static_url' | 'url'>
+->;
++export type ExtraCustomEmojiMap = Record<string, CustomEmojiRenderFields>;
+ 
+ export type EmojiWorkerMessage =
+   | { type: 'ready' }
+diff --git a/app/javascript/mastodon/features/emoji/worker.ts b/app/javascript/mastodon/features/emoji/worker.ts
+index 49b7ce4..297133e 100644
+--- a/app/javascript/mastodon/features/emoji/worker.ts
++++ b/app/javascript/mastodon/features/emoji/worker.ts
+@@ -30,7 +30,7 @@ async function loadData(storeName: string) {
+     importCount = (await importEmojiData(storeName))?.length;
+   }
+ 
+-  if (importCount) {
++  if (importCount !== undefined) {
+     self.postMessage({
+       type: 'done',
+       storeName,
+diff --git a/app/javascript/mastodon/features/ui/components/modal_root.jsx b/app/javascript/mastodon/features/ui/components/modal_root.jsx
+index 46fc0d7..38b0767 100644
+--- a/app/javascript/mastodon/features/ui/components/modal_root.jsx
++++ b/app/javascript/mastodon/features/ui/components/modal_root.jsx
+@@ -53,6 +53,7 @@ export const MODAL_COMPONENTS = {
+   'MEDIA': () => Promise.resolve({ default: MediaModal }),
+   'VIDEO': () => Promise.resolve({ default: VideoModal }),
+   'AUDIO': () => Promise.resolve({ default: AudioModal }),
++  'CUSTOM_EMOJI': () => import('../../emoji/details').then(({ EmojiDetails }) => ({ default: EmojiDetails })),
+   'IMAGE': () => Promise.resolve({ default: ImageModal }),
+   'BOOST': () => Promise.resolve({ default: BoostModal }),
+   'CONFIRM': () => Promise.resolve({ default: ConfirmationModal }),
+diff --git a/app/javascript/mastodon/hooks/useCustomEmojis.ts b/app/javascript/mastodon/hooks/useCustomEmojis.ts
+index 213b7de..6ba5754 100644
+--- a/app/javascript/mastodon/hooks/useCustomEmojis.ts
++++ b/app/javascript/mastodon/hooks/useCustomEmojis.ts
+@@ -1,25 +1,5 @@
+-import { createAppSelector, useAppSelector } from '@/mastodon/store';
+-
+-import type { ExtraCustomEmojiMap } from '../features/emoji/types';
+-
+-const selectCustomEmojis = createAppSelector(
+-  [(state) => state.emojis.custom],
+-  (custom) => {
+-    const emojis: ExtraCustomEmojiMap = {};
+-    for (const shortcode in custom) {
+-      const emoji = custom[shortcode];
+-      if (!emoji) {
+-        continue;
+-      }
+-      emojis[shortcode] = {
+-        shortcode,
+-        ...emoji,
+-      };
+-    }
+-    return emojis;
+-  },
+-);
++import { useAppSelector } from '@/mastodon/store';
+ 
+ export function useCustomEmojis() {
+-  return useAppSelector(selectCustomEmojis);
++  return useAppSelector((state) => state.emojis.custom);
+ }
+diff --git a/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/en.json b/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/en.json
+new file mode 100644
+index 0000000..a5d612c
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/en.json
+@@ -0,0 +1,20 @@
++{
++  "custom_emoji.allow": "Allowed",
++  "custom_emoji.alt": "Alternative text",
++  "custom_emoji.conditional": "Subject to conditions",
++  "custom_emoji.copy": "Copy shortcode",
++  "custom_emoji.copyright": "Copyright",
++  "custom_emoji.creators": "Creators",
++  "custom_emoji.credit": "Credit",
++  "custom_emoji.deny": "Not allowed",
++  "custom_emoji.inspect": "Show details when selecting a custom emoji",
++  "custom_emoji.keywords": "Search terms",
++  "custom_emoji.license": "License",
++  "custom_emoji.links": "Related links",
++  "custom_emoji.name": "Display name",
++  "custom_emoji.permission": "Copying to another server",
++  "custom_emoji.source": "Source",
++  "custom_emoji.terms": "Usage information",
++  "custom_emoji.title": "Emoji details",
++  "custom_emoji.unspecified": "Unspecified"
++}
+diff --git a/app/javascript/mastodon/models/status.ts b/app/javascript/mastodon/models/status.ts
+index eec92d9..9dcbeba 100644
+--- a/app/javascript/mastodon/models/status.ts
++++ b/app/javascript/mastodon/models/status.ts
+@@ -3,7 +3,6 @@ import type { RecordOf } from 'immutable';
+ import type { Simplify } from 'type-fest';
+ 
+ import type { ApiCollectionJSON } from '@/mastodon/api_types/collections';
+-import type { ApiCustomEmojiJSON } from '@/mastodon/api_types/custom_emoji';
+ import type {
+   ApiAudioAttachmentJSON,
+   ApiGifvAttachmentJSON,
+@@ -27,6 +26,7 @@ import type {
+   ApiTagJSON,
+   StatusVisibility,
+ } from '@/mastodon/api_types/statuses';
++import type { CustomEmojiRenderFields } from '@/mastodon/features/emoji/types';
+ 
+ import type { AccountShapeFull } from './account';
+ 
+@@ -66,7 +66,7 @@ export interface StatusShape {
+ 
+   // Embeds
+   card?: CardShape;
+-  emojis: Pick<ApiCustomEmojiJSON, 'shortcode' | 'static_url' | 'url'>[];
++  emojis: CustomEmojiRenderFields[];
+   media_attachments: MediaAttachmentShape[];
+   mentions: ApiMentionJSON[];
+   poll?: string;
+diff --git a/app/javascript/mastodon/reducers/announcements.js b/app/javascript/mastodon/reducers/announcements.js
+index a938c68..aaebefc 100644
+--- a/app/javascript/mastodon/reducers/announcements.js
++++ b/app/javascript/mastodon/reducers/announcements.js
+@@ -39,7 +39,8 @@ const updateReaction = (state, id, name, updater) => state.update('items', list
+   return announcement;
+ }));
+ 
+-const updateReactionCount = (state, reaction) => updateReaction(state, reaction.announcement_id, reaction.name, x => x.set('count', reaction.count));
++// A streaming reaction carries a fresh public snapshot, but no personal vote.
++const updateReactionCount = (state, { announcement_id, name, ...reaction }) => updateReaction(state, announcement_id, name, x => x.merge(fromJS(reaction)));
+ 
+ const addReaction = (state, id, name) => updateReaction(state, id, name, x => x.set('me', true).update('count', y => y + 1));
+ 
+@@ -51,10 +52,14 @@ const updateAnnouncement = (state, announcement) => {
+   const idx = state.get('items').findIndex(x => x.get('id') === announcement.get('id'));
+ 
+   if (idx > -1) {
+-    // Deep merge is used because announcements from the streaming API do not contain
+-    // personalized data about which reactions have been selected by the given user,
+-    // and that is information we want to preserve
+-    return state.update('items', list => sortAnnouncements(list.update(idx, x => x.mergeDeep(announcement))));
++    // Keep personal votes by name. A deep merge would retain deleted translations,
++    // append duplicate array members and transfer votes between reordered rows.
++    const previous = state.getIn(['items', idx]);
++    if (announcement.has('reactions')) {
++      const votes = new Map(previous.get('reactions', ImmutableList()).map(item => [item.get('name'), item.get('me')]));
++      announcement = announcement.update('reactions', reactions => reactions.map(item => item.set('me', item.get('me', votes.get(item.get('name')) ?? false))));
++    }
++    return state.update('items', list => sortAnnouncements(list.update(idx, x => x.merge(announcement))));
+   }
+ 
+   return state.update('items', list => sortAnnouncements(list.unshift(announcement)));
+diff --git a/app/javascript/mastodon/reducers/announcements.test.ts b/app/javascript/mastodon/reducers/announcements.test.ts
+new file mode 100644
+index 0000000..339ed2f
+--- /dev/null
++++ b/app/javascript/mastodon/reducers/announcements.test.ts
+@@ -0,0 +1,84 @@
++import {
++  ANNOUNCEMENTS_FETCH_SUCCESS,
++  ANNOUNCEMENTS_UPDATE,
++  ANNOUNCEMENTS_REACTION_UPDATE,
++} from '@/mastodon/actions/announcements';
++import { customEmojiFactory } from '@/testing/factories';
++
++import reducer from './announcements';
++
++type Args = Parameters<typeof reducer>;
++const announcements = reducer as (...args: Args) => NonNullable<Args[0]>;
++
++const emoji = customEmojiFactory({
++  shortcode: 'wave',
++  brightness: 'dark',
++  localizations: { ko: { display_name: '인사' } },
++});
++const reaction = { name: 'wave', count: 1, custom_emoji: emoji };
++const unicode = { name: '🐱', count: 2 };
++const initial = () =>
++  announcements(undefined, {
++    type: ANNOUNCEMENTS_FETCH_SUCCESS,
++    announcements: [
++      {
++        id: '11',
++        reactions: [
++          { ...reaction, me: true },
++          { ...unicode, me: false },
++        ],
++      },
++    ],
++  });
++
++describe('announcement updates', () => {
++  it('keeps my vote and replaces the complete metadata snapshot on a streaming count change', () => {
++    const update = {
++      ...reaction,
++      count: 2,
++      custom_emoji: { ...emoji, localizations: {} },
++    };
++    const state = announcements(initial(), {
++      type: ANNOUNCEMENTS_REACTION_UPDATE,
++      reaction: { announcement_id: '11', ...update },
++    });
++    expect(state.getIn(['items', 0, 'reactions', 0, 'me'])).toBe(true);
++    expect(state.getIn(['items', 0, 'reactions', 0, 'count'])).toBe(2);
++    expect(
++      state.getIn([
++        'items',
++        0,
++        'reactions',
++        0,
++        'custom_emoji',
++        'localizations',
++        'ko',
++      ]),
++    ).toBeUndefined();
++  });
++
++  it('adds new reaction-only emoji and matches votes by name when the order changes', () => {
++    const extra = {
++      name: 'other',
++      count: 2,
++      custom_emoji: { ...emoji, shortcode: 'other' },
++    };
++    const state = announcements(initial(), {
++      type: ANNOUNCEMENTS_REACTION_UPDATE,
++      reaction: { announcement_id: '11', ...extra },
++    });
++    expect(
++      state.getIn(['items', 0, 'reactions', 2, 'custom_emoji', 'brightness']),
++    ).toBe('dark');
++    const moved = announcements(state, {
++      type: ANNOUNCEMENTS_UPDATE,
++      announcement: { id: '11', reactions: [unicode, reaction] },
++    });
++    expect(moved.getIn(['items', 0, 'reactions', 0, 'me'])).toBe(false);
++    expect(
++      moved.getIn(['items', 0, 'reactions', 0, 'custom_emoji']),
++    ).toBeUndefined();
++    expect(moved.getIn(['items', 0, 'reactions', 1, 'me'])).toBe(true);
++    expect(moved.getIn(['items', 0, 'reactions', 2])).toBeUndefined();
++  });
++});
+diff --git a/app/javascript/mastodon/reducers/slices/emojis.ts b/app/javascript/mastodon/reducers/slices/emojis.ts
+index 6863fb2..b59784c 100644
+--- a/app/javascript/mastodon/reducers/slices/emojis.ts
++++ b/app/javascript/mastodon/reducers/slices/emojis.ts
+@@ -8,7 +8,7 @@ import { toSupportedLocale } from '@/mastodon/features/emoji/locale';
+ import { createAsyncThunk } from '@/mastodon/store/typed_functions';
+ 
+ interface EmojisState {
+-  custom: Record<string, Pick<ApiCustomEmojiJSON, 'url' | 'static_url'>>;
++  custom: Record<string, ApiCustomEmojiJSON>;
+   customCategories: Record<string, string[]>; // { name: shortcodes[] }
+   customLoaded: boolean;
+   localesLoaded: Locale[];
+@@ -35,26 +35,20 @@ const emojisSlice = createSlice({
+   extraReducers(builder) {
+     builder.addAsyncThunk(loadCustomEmojis, {
+       fulfilled(state, action) {
+-        if (!action.payload?.length) {
+-          return;
+-        }
+-
+-        for (const emoji of action.payload) {
+-          const { shortcode, category, url, static_url } = emoji;
+-          state.custom[shortcode] = {
+-            url,
+-            static_url,
+-          };
+-
+-          if (category) {
+-            state.customCategories[category] ??= [];
+-            if (!state.customCategories[category].includes(shortcode)) {
+-              state.customCategories[category].push(shortcode);
+-            }
+-          }
+-
+-          state.customLoaded = true;
++        if (!action.payload) return;
++        // IndexedDB returns a complete snapshot, including removals and category changes.
++        const categories = new Map<string, string[]>();
++        state.custom = Object.fromEntries(
++          action.payload.map((emoji) => [emoji.shortcode, emoji]),
++        );
++        for (const { shortcode, category } of action.payload) {
++          if (!category) continue;
++          const codes = categories.get(category) ?? [];
++          codes.push(shortcode);
++          categories.set(category, codes);
+         }
++        state.customCategories = Object.fromEntries(categories);
++        state.customLoaded = true;
+       },
+     });
+   },
+diff --git a/app/javascript/styles/mastodon/components.scss b/app/javascript/styles/mastodon/components.scss
+index 1827bfa..7f0f481 100644
+--- a/app/javascript/styles/mastodon/components.scss
++++ b/app/javascript/styles/mastodon/components.scss
+@@ -350,6 +350,12 @@ body > [data-popover-placement] {
+   }
+ }
+ 
++html[data-color-scheme='dark'] img[data-emoji-brightness='dark'],
++html[data-color-scheme='light'] img[data-emoji-brightness='light'] {
++  filter: var(--emoji-outline, none);
++  scale: 0.9;
++}
++
+ .emojione {
+   --emoji-size: 16px;
+ 
+@@ -364,6 +370,19 @@ body > [data-popover-placement] {
+     width: auto;
+     min-width: var(--emoji-size);
+     height: var(--emoji-size);
++
++    &[data-emoji-sized] {
++      min-width: 0;
++    }
++
++    &[role='button'] {
++      cursor: pointer;
++
++      &:focus-visible {
++        outline: 2px solid var(--color-text-brand);
++        outline-offset: 2px;
++      }
++    }
+   }
+ 
+   img {
+diff --git a/app/javascript/styles/mastodon/emoji_picker.scss b/app/javascript/styles/mastodon/emoji_picker.scss
+index aaec783..8310e2e 100644
+--- a/app/javascript/styles/mastodon/emoji_picker.scss
++++ b/app/javascript/styles/mastodon/emoji_picker.scss
+@@ -229,10 +229,15 @@
+ 
+ .emoji-mart-emoji-custom img {
+   display: block;
++
+   // emoji-mart sets a square width and height inline.
+   width: auto !important;
+   min-width: 22px;
+   object-fit: contain;
++
++  &[style*='aspect-ratio'] {
++    min-width: 0;
++  }
+ }
+ 
+ .emoji-mart-no-results {
+diff --git a/app/lib/emoji_formatter.rb b/app/lib/emoji_formatter.rb
+index 05f776c..13daa11 100644
+--- a/app/lib/emoji_formatter.rb
++++ b/app/lib/emoji_formatter.rb
+@@ -71,36 +71,42 @@ class EmojiFormatter
+   private
+ 
+   def emoji_map
+-    @emoji_map ||= custom_emojis.to_h { |e| [e.shortcode, [full_asset_url(e.image.url), full_asset_url(e.image.url(:static))]] }
++    @emoji_map ||= custom_emojis.index_by(&:shortcode)
+   end
+ 
+   def tag_for_emoji(shortcode, emoji)
+     return content_tag(:span, ":#{shortcode}:", translate: 'no') if raw_shortcode?
+ 
+-    original_url, static_url = emoji
+-
+-    image_tag(
+-      animate? ? original_url : static_url,
+-      image_attributes.merge(alt: ":#{shortcode}:", title: ":#{shortcode}:", data: image_data_attributes(original_url, static_url))
+-    )
++    @images ||= {}
++    @images[shortcode] ||= emoji_image(emoji)
+   end
+ 
+-  def image_attributes
+-    { rel: 'emoji', draggable: false, width: 16, height: 16, class: image_class_names, style: image_style }
+-  end
++  def emoji_image(emoji)
++    original_url = full_asset_url(emoji.image.url)
++    static_url = full_asset_url(emoji.image.url(:static))
++    text = emoji.localized_metadata
++    code = ":#{emoji.shortcode}:"
++    data = { emoji_brightness: emoji.brightness }
++    unless animate?
++      data[:original] = original_url
++      data[:static] = static_url
++    end
+ 
+-  def image_data_attributes(original_url, static_url)
+-    { original: original_url, static: static_url } unless animate?
++    # The tooltip is visual. Assistive technology should read one label only.
++    attributes = { rel: 'emoji', draggable: false, width: 16, height: 16, class: image_class_names,
++                   alt: code, title: [text[:display_name], code].compact.join(' '), 'aria-label': text[:spoken], 'aria-description': '', style: options[:style] }
++    if emoji.width&.positive? && emoji.height&.positive?
++      data[:emoji_sized] = "#{emoji.width} / #{emoji.height}"
++      attributes[:width] = [(16.0 * emoji.width / emoji.height).round, 1].max
++      attributes[:style] = "#{options[:style]} aspect-ratio: #{data[:emoji_sized]};" if options[:style]
++    end
++    image_tag(animate? ? original_url : static_url, attributes.merge(data: data))
+   end
+ 
+   def image_class_names
+     animate? ? 'emojione' : 'emojione custom-emoji'
+   end
+ 
+-  def image_style
+-    @options[:style]
+-  end
+-
+   def animate?
+     @options[:animate] || @options.key?(:style)
+   end
+diff --git a/spec/lib/emoji_formatter_spec.rb b/spec/lib/emoji_formatter_spec.rb
+index e5a0efa..6b68a3c 100644
+--- a/spec/lib/emoji_formatter_spec.rb
++++ b/spec/lib/emoji_formatter_spec.rb
+@@ -14,6 +14,37 @@ RSpec.describe EmojiFormatter do
+ 
+     let(:emojis) { [emoji] }
+ 
++    context 'with custom emoji metadata' do
++      let(:text) { preformat_text('Look :coolcat: :coolcat:') }
++      let(:attributes) { { width: 240, height: 80, brightness: :dark, alt_text: 'English', localizations: { 'ko' => { 'display_name' => '<Cat> 🐱' } } } }
++
++      before { emoji.update!(attributes) }
++
++      it 'keeps the shortcode, selects the spoken name and reserves space on all occurrences' do
++        nodes = I18n.with_locale(:ko) { Nokogiri::HTML5.fragment(subject).css('img') }
++        expect(nodes.size).to eq(2)
++        expect(nodes.map(&:to_h)).to all(include('aria-label' => '<Cat> 🐱', 'aria-description' => '', 'alt' => ':coolcat:', 'title' => '<Cat> 🐱 :coolcat:',
++                                                 'data-emoji-brightness' => 'dark', 'width' => '48', 'height' => '16', 'data-emoji-sized' => '240 / 80'))
++        expect(nodes.first['data-original']).to be_present
++      end
++
++      it 'keeps the original animation and text-only paths' do
++        node = Nokogiri::HTML5.fragment(described_class.new(text, emojis, animate: true).to_s).at_css('img')
++        expect(node['aria-label']).to eq('English')
++        expect(node['data-original']).to be_nil
++        expect(node['class']).to eq('emojione')
++        expect(described_class.new(text, emojis, raw_shortcode: true).to_s).to include('<span translate="no">:coolcat:</span>')
++      end
++
++      it 'does not use a zero dimension or derive labels from private fields' do
++        emoji.update_columns(width: nil, height: nil, description: 'Internal')
++        node = Nokogiri::HTML5.fragment(subject).at_css('img')
++        expect(node.to_h).to_not have_key('data-emoji-sized')
++        expect(node.to_h).to_not have_key('style')
++        expect(subject).to_not include('Internal')
++      end
++    end
++
+     context 'when given text that is not marked as html-safe' do
+       let(:text) { 'Foo' }
+ 

@@ -1,0 +1,557 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 01:31:04 +0900
+Subject: [PATCH] Share custom emoji metadata across status reactions
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/controllers/api/v1/statuses/reactions_controller.rb b/app/controllers/api/v1/statuses/reactions_controller.rb
+index 8af93cc..b95186b 100644
+--- a/app/controllers/api/v1/statuses/reactions_controller.rb
++++ b/app/controllers/api/v1/statuses/reactions_controller.rb
+@@ -51,13 +51,13 @@ class Api::V1::Statuses::ReactionsController < Api::V1::Statuses::BaseController
+   private
+ 
+   def select_reactions
+-    StatusReaction.select(
++    StatusReaction.with_custom_emoji.select(
+       [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count', 'FALSE AS me']
+     ).where(status_id: @status.id)
+   end
+ 
+   def set_reactions
+-    @reactions = ordered_reactions.select(
++    @reactions = ordered_reactions.with_custom_emoji.preload(:account).select(
+       [:id, :account_id, :name, :custom_emoji_id].tap do |values|
+         values << StatusReaction.value_for_reaction_me_column(current_account&.id)
+       end
+diff --git a/app/lib/activitypub/activity.rb b/app/lib/activitypub/activity.rb
+index e59044c..5f7ca99 100644
+--- a/app/lib/activitypub/activity.rb
++++ b/app/lib/activitypub/activity.rb
+@@ -192,25 +192,13 @@ class ActivityPub::Activity
+     nil
+   end
+ 
+-  def process_emoji_tags(name, tags)
+-    tag = as_array(tags).find { |item| item.is_a?(Hash) && item['type'] == 'Emoji' && item['name'] == ":#{name}:" }
+-    return if tag.nil?
+-
+-    custom_emoji_parser = ActivityPub::Parser::CustomEmojiParser.new(tag)
+-    return if custom_emoji_parser.shortcode.blank? || custom_emoji_parser.image_remote_url.blank? || name != custom_emoji_parser.shortcode
+-
+-    emoji = CustomEmoji.find_by(shortcode: custom_emoji_parser.shortcode, domain: @account.domain)
+-    return emoji if emoji.present? && custom_emoji_parser.image_remote_url == emoji.image_remote_url && (custom_emoji_parser.updated_at.nil? || custom_emoji_parser.updated_at < emoji.updated_at)
+-
+-    begin
+-      emoji ||= CustomEmoji.new(domain: @account.domain, shortcode: custom_emoji_parser.shortcode, uri: custom_emoji_parser.uri)
+-      emoji.image_remote_url = custom_emoji_parser.image_remote_url
+-      return unless emoji.save
+-    rescue Seahorse::Client::NetworkingError => e
+-      Rails.logger.warn "Error fetching emoji: #{e}"
+-      return
+-    end
+-
+-    emoji
++  # Like and EmojiReact put the tag on the activity itself. An Undo carries
++  # the same activity inside its object and inherits the outer context.
++  def process_emoji_tags(name, document = @json)
++    tag = as_array(document['tag']).find { |item| item.is_a?(Hash) && item['name'] == ":#{name}:" && Array.wrap(item['type']).include?('Emoji') }
++    return unless tag
++
++    parent = @json unless document.equal?(@json)
++    ActivityPub::ProcessCustomEmojiService.new(document, parent: parent, original: @options[:original_activity]).call(tag, @account.domain)
+   end
+ end
+diff --git a/app/lib/activitypub/activity/emoji_react.rb b/app/lib/activitypub/activity/emoji_react.rb
+index 559d1d2..6a90fb9 100644
+--- a/app/lib/activitypub/activity/emoji_react.rb
++++ b/app/lib/activitypub/activity/emoji_react.rb
+@@ -14,7 +14,7 @@ class ActivityPub::Activity::EmojiReact < ActivityPub::Activity
+ 
+     if CUSTOM_EMOJI_REGEX.match?(name)
+       name.delete!(':')
+-      custom_emoji = process_emoji_tags(name, @json['tag'])
++      custom_emoji = process_emoji_tags(name)
+ 
+       return if custom_emoji.nil?
+     end
+diff --git a/app/lib/activitypub/activity/like.rb b/app/lib/activitypub/activity/like.rb
+index da7886e..f5f96cf 100644
+--- a/app/lib/activitypub/activity/like.rb
++++ b/app/lib/activitypub/activity/like.rb
+@@ -30,7 +30,7 @@ class ActivityPub::Activity::Like < ActivityPub::Activity
+ 
+     if CUSTOM_EMOJI_REGEX.match?(name)
+       name.delete!(':')
+-      custom_emoji = process_emoji_tags(name, @json['tag'])
++      custom_emoji = process_emoji_tags(name)
+ 
+       return true if custom_emoji.nil?
+     end
+diff --git a/app/lib/activitypub/activity/undo.rb b/app/lib/activitypub/activity/undo.rb
+index 79a03ce..74a54a4 100644
+--- a/app/lib/activitypub/activity/undo.rb
++++ b/app/lib/activitypub/activity/undo.rb
+@@ -134,7 +134,7 @@ class ActivityPub::Activity::Undo < ActivityPub::Activity
+ 
+     if CUSTOM_EMOJI_REGEX.match?(name)
+       name.delete!(':')
+-      custom_emoji = process_emoji_tags(name, @object['tag'])
++      custom_emoji = process_emoji_tags(name, @object)
+ 
+       return if custom_emoji.nil?
+     end
+diff --git a/app/models/notification.rb b/app/models/notification.rb
+index e21e883..bc6d9f6 100644
+--- a/app/models/notification.rb
++++ b/app/models/notification.rb
+@@ -118,7 +118,7 @@ class Notification < ApplicationRecord
+     mention: [mention: :status],
+     quote: [quote: :status],
+     favourite: [favourite: :status],
+-    reaction: [status_reaction: :status],
++    reaction: [status_reaction: [:status, { custom_emoji: :translations }]],
+     poll: [poll: :status],
+     update: :status,
+     quoted_update: :status,
+diff --git a/app/models/status.rb b/app/models/status.rb
+index 1046360..dbff337 100644
+--- a/app/models/status.rb
++++ b/app/models/status.rb
+@@ -286,13 +286,11 @@ class Status < ApplicationRecord
+   end
+ 
+   def reactions(account_id = nil)
+-    grouped_ordered_status_reactions.select(
++    grouped_ordered_status_reactions.with_custom_emoji.select(
+       [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count'].tap do |values|
+         values << StatusReaction.value_for_reaction_me_column(account_id)
+       end
+-    ).to_a.tap do |records|
+-      ActiveRecord::Associations::Preloader.new(records: records, associations: :custom_emoji).call
+-    end
++    ).to_a
+   end
+ 
+   def ordered_media_attachments
+diff --git a/app/models/status_reaction.rb b/app/models/status_reaction.rb
+index 214a67f..349e4ea 100644
+--- a/app/models/status_reaction.rb
++++ b/app/models/status_reaction.rb
+@@ -34,6 +34,8 @@ class StatusReaction < ApplicationRecord
+   after_create :increment_cache_counters
+   after_destroy :decrement_cache_counters
+ 
++  scope :with_custom_emoji, -> { preload(custom_emoji: :translations) }
++
+   class << self
+     def value_for_reaction_me_column(account_id)
+       if account_id.nil?
+diff --git a/app/presenters/status_relationships_presenter.rb b/app/presenters/status_relationships_presenter.rb
+index 1f981c8..9711c38 100644
+--- a/app/presenters/status_relationships_presenter.rb
++++ b/app/presenters/status_relationships_presenter.rb
+@@ -63,14 +63,12 @@ class StatusRelationshipsPresenter
+   end
+ 
+   def build_reactions_map(status_ids, current_account_id)
+-    reactions = StatusReaction.select(
++    reactions = StatusReaction.with_custom_emoji.select(
+       [:status_id, :name, :custom_emoji_id, 'COUNT(*) as count'].tap do |values|
+         values << StatusReaction.value_for_reaction_me_column(current_account_id)
+       end
+     ).where(status_id: status_ids).group(:status_id, :name, :custom_emoji_id).order(Arel.sql('MIN(created_at)').asc).to_a
+ 
+-    ActiveRecord::Associations::Preloader.new(records: reactions, associations: :custom_emoji).call
+-
+     reactions.each_with_object({}) do |reaction, h|
+       h[reaction.status_id] ||= []
+       h[reaction.status_id].push(StatusReactionPresenter.new(name: reaction.name, custom_emoji: reaction.custom_emoji, count: reaction.count, me: reaction.me))
+diff --git a/app/serializers/rest/status_reaction_serializer.rb b/app/serializers/rest/status_reaction_serializer.rb
+index 9125a9a..0b5d8f3 100644
+--- a/app/serializers/rest/status_reaction_serializer.rb
++++ b/app/serializers/rest/status_reaction_serializer.rb
+@@ -11,6 +11,7 @@ class REST::StatusReactionSerializer < ActiveModel::Serializer
+   attribute :static_url, if: :custom_emoji?
+   attribute :count, unless: :exclude_count?
+ 
++  belongs_to :custom_emoji, serializer: REST::CustomEmojiSerializer, if: :custom_emoji?
+   belongs_to :account, serializer: REST::AccountSerializer, if: :include_account?
+ 
+   delegate :count, to: :object
+diff --git a/spec/lib/activitypub/activity_reaction_metadata_spec.rb b/spec/lib/activitypub/activity_reaction_metadata_spec.rb
+new file mode 100644
+index 0000000..c139c3d
+--- /dev/null
++++ b/spec/lib/activitypub/activity_reaction_metadata_spec.rb
+@@ -0,0 +1,92 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::Activity do
++  include JsonLdHelper
++
++  let(:sender) { Fabricate(:account, domain: 'sender.example', uri: 'https://sender.example/users/alice') }
++  let(:status) { Fabricate(:status) }
++  let(:url) { 'https://sender.example/media/cat.png' }
++  let(:id) { 'https://sender.example/emoji/1' }
++  let(:context) { [ActivityPub::TagManager::CONTEXT, ContextHelper::CONTEXT_EXTENSION_MAP.fetch(:emoji).merge(ContextHelper::CONTEXT_EXTENSION_MAP.fetch(:emoji_react))] }
++  let(:tag) do
++    { 'id' => id, 'type' => 'Emoji', 'name' => ':cat:', 'icon' => { 'type' => 'Image', 'url' => url },
++      'label' => 'Cat', 'labelMap' => { 'zh-Hant-TW' => '貓' }, 'brightness' => 'dark', 'copyPermission' => 'allow',
++      'license' => 'https://license.example/terms', '_misskey_license' => { 'freeText' => 'Free text' } }
++  end
++  let(:body) do
++    { '@context' => context, 'actor' => sender.uri, 'id' => 'https://sender.example/reactions/1', 'type' => 'EmojiReact',
++      'object' => ActivityPub::TagManager.instance.uri_for(status), 'content' => ':cat:', 'tag' => [tag] }
++  end
++
++  def send_activity(json)
++    ActivityPub::ProcessActivityService.new.call(json.to_json, sender)
++  end
++
++  def undo(json)
++    send_activity('@context' => context, 'actor' => sender.uri, 'id' => "#{json.fetch('id')}/undo",
++                  'type' => 'Undo', 'object' => json.except('@context'))
++  end
++
++  it 'reuses the cache for activity updates and Undo, keeping the original ID, references and the local copy', :attachment_processing do
++    stub_request(:get, url).to_return(body: attachment_fixture('emojo.png'))
++    send_activity(body)
++    vote = status.status_reactions.sole
++    remote = vote.custom_emoji
++    expect(remote).to have_attributes(display_name: 'Cat', brightness: 'dark', license_text: 'Free text', license_url: tag['license'],
++                                      uri: id, localizations: { 'zh-Hant-TW' => { 'display_name' => '貓' } })
++    local = remote.copy!
++    remote.update!(description: 'Keep')
++    new_url = "#{url}?2"
++    stub_request(:get, new_url).to_return(body: attachment_fixture('600x400.png'))
++    change = tag.merge('icon' => { 'url' => new_url }, 'id' => "#{id}0", 'label' => 'New')
++    send_activity(body.merge('tag' => change))
++    expect(status.status_reactions.sole).to eq(vote)
++    expect(vote.reload.custom_emoji_id).to eq(remote.id)
++    expect(remote.reload).to have_attributes(uri: id, width: 600, height: 400, display_name: 'New', description: 'Keep')
++    expect(local.reload).to have_attributes(based_on_uri: id, display_name: 'Cat', width: 128, height: 125)
++    undo(body.merge('tag' => [change.merge('label' => 'Updated', 'brightness' => 'light')]))
++    expect(status.status_reactions).to be_empty
++    expect(remote.reload).to have_attributes(display_name: 'Updated', brightness: 'light', description: 'Keep')
++    expect(a_request(:get, url)).to have_been_made.once
++    expect(a_request(:get, new_url)).to have_been_made.once
++  end
++
++  it 'uses the enclosing context on Misskey Like and Undo and skips unrelated tags' do
++    stub_request(:get, url).to_return(body: attachment_fixture('emojo.png'))
++    other = tag.merge('name' => ':other:', 'icon' => { 'url' => 'https://sender.example/ignored.png' })
++    like = body.except('content').merge('type' => 'Like', '_misskey_reaction' => ':cat:', 'tag' => [other, tag])
++    send_activity(like)
++    remote = status.status_reactions.sole.custom_emoji
++    expect(status.favourites).to be_empty
++    expect(remote).to have_attributes(display_name: 'Cat', brightness: 'dark')
++    expect(CustomEmoji.exists?(domain: sender.domain, shortcode: 'other')).to be false
++    undo(like.merge('tag' => [tag.slice('id', 'type', 'name', 'icon')]))
++    expect(status.status_reactions).to be_empty
++    expect(remote.reload).to have_attributes(display_name: nil, localizations: {}, brightness: 'unspecified', license_url: nil, license_text: nil)
++    expect(a_request(:get, url)).to have_been_made.once
++  end
++
++  it 'checks original extension size and field validity after compaction without discarding the reaction' do
++    remote = Fabricate(:custom_emoji, shortcode: 'cat', domain: sender.domain, uri: id, display_name: 'Old', brightness: :neutral)
++    remote.update_column(:image_remote_url, url)
++    oversized = body.merge('tag' => [tag.merge('keywords' => [' ' * 65_536])])
++    described_class.factory(compact(oversized), sender, original_activity: oversized).perform
++    expect(status.status_reactions.sole.custom_emoji_id).to eq(remote.id)
++    expect(remote.reload).to have_attributes(display_name: 'Old', brightness: 'neutral')
++    invalid = body.merge('tag' => [tag.merge('brightness' => 'other')])
++    described_class.factory(compact(invalid), sender, original_activity: invalid).perform
++    expect(remote.reload).to have_attributes(display_name: 'Cat', brightness: 'neutral', license_text: 'Free text')
++  end
++
++  it 'rejects mismatched and failed tags without creating fallback favourites or replacing the cache' do
++    remote = Fabricate(:custom_emoji, shortcode: 'cat', domain: sender.domain, uri: id, display_name: 'Keep')
++    stub_request(:get, url).to_return(status: 503)
++    send_activity(body.merge('tag' => [nil, {}, tag.merge('name' => ':other:')]))
++    send_activity(body.merge('type' => 'Like'))
++    expect(remote.reload.display_name).to eq('Keep')
++    expect(status.status_reactions).to be_empty
++    expect(status.favourites).to be_empty
++  end
++end
+diff --git a/spec/mailers/notification_mailer_spec.rb b/spec/mailers/notification_mailer_spec.rb
+index 7168a39..c0fd009 100644
+--- a/spec/mailers/notification_mailer_spec.rb
++++ b/spec/mailers/notification_mailer_spec.rb
+@@ -130,6 +130,18 @@ RSpec.describe NotificationMailer do
+ 
+     it_behaves_like 'localized subject', 'notification_mailer.reaction.subject', name: 'bob'
+ 
++    context 'when reacting with a custom emoji' do
++      let(:emoji) { Fabricate(:custom_emoji, shortcode: 'mail_cat', display_name: 'Cat name', alt_text: 'Purring', description: 'Private note') }
++      let(:reaction) { StatusReaction.create!(account: sender, status: own_status, name: emoji.shortcode, custom_emoji: emoji) }
++
++      it 'keeps both versions of the mail free of reaction-specific names, images and metadata' do
++        [mail.text_part, mail.html_part].each do |part|
++          expect(part.body.decoded).to include('The body of the own status')
++          expect(part.body.decoded).to_not match(/mail_cat|Cat name|Purring|Private note|custom_emojis/)
++        end
++      end
++    end
++
+     it 'renders the email without exposing the reaction name' do
+       expect { mail.deliver }
+         .to send_email(
+diff --git a/spec/requests/api/v1/statuses/reaction_metadata_spec.rb b/spec/requests/api/v1/statuses/reaction_metadata_spec.rb
+new file mode 100644
+index 0000000..24618a1
+--- /dev/null
++++ b/spec/requests/api/v1/statuses/reaction_metadata_spec.rb
+@@ -0,0 +1,126 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe 'Custom emoji in status reactions' do
++  include_context 'with API authentication', oauth_scopes: 'read write:favourites'
++
++  let(:status) { Fabricate(:status, account: user.account, text: 'Only the reaction has an emoji') }
++  let(:emoji) do
++    Fabricate(:custom_emoji, domain: 'remote.example', shortcode: 'cat', uri: 'https://remote.example/emoji/1',
++                             display_name: 'Cat', localizations: { ko: { alt_text: '고양이' } }, brightness: :dark,
++                             description: 'PRIVATE NOTE', created_by: user.account, updated_by: user.account,
++                             based_on_uri: 'https://private.example/source', related_links: ['https://art.example/page'])
++  end
++  let(:reaction) { Fabricate(:status_reaction, status: status, name: emoji.shortcode, custom_emoji: emoji) }
++
++  def verify_public_data(entry)
++    data = entry.fetch('custom_emoji')
++    expect(entry).to include('name' => 'cat@remote.example', 'url' => data.fetch('url'), 'static_url' => data.fetch('static_url'))
++    expect(data).to include('id' => emoji.id.to_s, 'shortcode' => 'cat', 'display_name' => 'Cat', 'brightness' => 'dark',
++                            'localizations' => { 'ko' => { 'alt_text' => '고양이' } }, 'related_links' => ['https://art.example/page'])
++    expect(data.keys & %w(description created_by_id updated_by_id based_on_uri)).to be_empty
++    expect(entry.to_json).to_not include('PRIVATE NOTE')
++    expect(entry.to_json).to_not include('private.example')
++    data
++  end
++
++  def reaction_list(auth)
++    get api_v1_status_reactions_path(status.id), headers: auth
++    expect(response).to have_http_status(200)
++    response.parsed_body.index_by { |row| row.fetch('id') }
++  end
++
++  it 'keeps reaction IDs separate, preserves the old fields and omits custom_emoji for Unicode' do
++    reaction
++    unicode = Fabricate(:status_reaction, status: status, account: user.account)
++    [headers, {}].each do |auth|
++      individual = reaction_list(auth)
++      expect(individual.keys).to contain_exactly(reaction.id.to_s, unicode.id.to_s)
++      item = individual.fetch(reaction.id.to_s)
++      expect(item.keys).to contain_exactly('id', 'account', 'name', 'url', 'static_url', 'custom_emoji')
++      expect(individual.fetch(unicode.id.to_s).keys).to contain_exactly('id', 'account', 'name')
++      data = verify_public_data(item)
++
++      get api_v1_status_path(status.id), headers: auth
++      expect(response).to have_http_status(200)
++      aggregates = response.parsed_body.fetch('reactions').index_by { |row| row.fetch('name') }
++      aggregate = aggregates.fetch('cat@remote.example')
++      expect(aggregate).to include('count' => 1)
++      expect(aggregate).to_not have_key('id')
++      expect(aggregate.key?('me')).to eq(auth.present?)
++      expect(verify_public_data(aggregate)).to eq(data)
++      expect(aggregates.fetch('👍').keys & %w(id url static_url custom_emoji)).to be_empty
++    end
++  end
++
++  it 'continues to filter by the qualified reaction name' do
++    reaction
++    Fabricate(:status_reaction, status: status)
++    get api_v1_status_reactions_path(status.id), params: { emoji: 'cat@remote.example' }, headers: headers
++    expect(response.parsed_body).to contain_exactly(a_hash_including('id' => reaction.id.to_s, 'name' => 'cat@remote.example'))
++  end
++
++  it 'retains the nested object in fan-out, notifications and single notification groups only' do
++    note = Notification.create!(account: user.account, activity: reaction)
++    options = { scope: user, scope_name: :current_user }
++    group = NotificationGroup.from_notifications([note]).first
++    json = serialized_record_json(note, REST::NotificationSerializer, options: options)
++    grouped = serialized_record_json(group, REST::NotificationGroupSerializer, options: options)
++    [json, grouped].each do |entry|
++      expect(entry.dig('reaction', 'id')).to eq(reaction.id.to_s)
++      verify_public_data(entry.fetch('reaction'))
++    end
++    group.notifications_count = 2
++    expect(serialized_record_json(group, REST::NotificationGroupSerializer, options: options)).to_not have_key('reaction')
++
++    hydrated = StatusCacheHydrator.new(status).hydrate(user.account).as_json
++    verify_public_data(hydrated.fetch('reactions').first)
++  end
++
++  def create_notifications
++    Array.new(5) do |i|
++      item = Fabricate(:custom_emoji, shortcode: "only_#{i}", visible_in_picker: false, localizations: { ko: { display_name: '반응' } })
++      vote = Fabricate(:status_reaction, status: status, name: item.shortcode, custom_emoji: item)
++      Notification.create!(account: user.account, activity: vote)
++    end
++  end
++
++  it 'fetches translations once per page and aggregate, including multiple non-picker emoji' do
++    notes = create_notifications
++    queries = []
++    capture = ->(*args) { queries << args.last[:sql] if args.last[:sql].include?('FROM "custom_emoji_translations"') }
++    ActiveSupport::Notifications.subscribed(capture, 'sql.active_record') do
++      get api_v1_status_reactions_path(status.id), headers: headers
++      expect(response.parsed_body.map { |e| e.dig('custom_emoji', 'localizations', 'ko', 'display_name') }).to eq(['반응'] * 5)
++      expect(queries.size).to eq(1)
++      queries.clear
++      get api_v1_status_path(status.id), headers: headers
++      expect(response.parsed_body['reactions'].size).to eq(5)
++      expect(queries.size).to eq(1)
++      queries.clear
++      items = Notification.where(id: notes).to_a
++      Notification.preload_cache_collection_target_statuses(items) { |records| records }
++      expect(items.map { |item| item.reaction.custom_emoji.localizations.dig('ko', 'display_name') }).to eq(['반응'] * 5)
++      expect(queries.size).to eq(1)
++    end
++  end
++
++  it 'allows users with different roles to react with a copy-denied local emoji and to undo' do
++    local = Fabricate(:custom_emoji, shortcode: 'deny_copy', copy_permission: :deny)
++    manager = Fabricate(:admin_user)
++    token = Fabricate(:accessible_access_token, resource_owner_id: manager.id, scopes: 'write:favourites')
++    expect(user.role).to_not eq(manager.role)
++    [headers, { 'Authorization' => "Bearer #{token.token}" }].each_with_index do |auth, index|
++      post "/api/v1/statuses/#{status.id}/react/deny_copy", headers: auth
++      expect(response).to have_http_status(200)
++      expect(response.parsed_body['reactions']).to contain_exactly(
++        a_hash_including('name' => 'deny_copy', 'me' => true, 'count' => index + 1, 'custom_emoji' => a_hash_including('id' => local.id.to_s, 'copy_permission' => 'deny'))
++      )
++    end
++    post "/api/v1/statuses/#{status.id}/unreact/deny_copy", headers: headers
++    expect(response.parsed_body['reactions']).to contain_exactly(
++      a_hash_including('me' => false, 'count' => 1, 'custom_emoji' => a_hash_including('shortcode' => 'deny_copy'))
++    )
++  end
++end
+diff --git a/spec/serializers/activitypub/emoji_reaction_serializer_spec.rb b/spec/serializers/activitypub/emoji_reaction_serializer_spec.rb
+new file mode 100644
+index 0000000..2d8f827
+--- /dev/null
++++ b/spec/serializers/activitypub/emoji_reaction_serializer_spec.rb
+@@ -0,0 +1,91 @@
++# frozen_string_literal: true
++
++require 'rails_helper'
++
++RSpec.describe ActivityPub::EmojiReactionSerializer do
++  include JsonLdHelper
++
++  let(:languages) { %w(en-GB zh-Hant-TW pt-BR sr-Latn) }
++  let(:emoji) do
++    Fabricate(:custom_emoji, shortcode: 'cat_wave', display_name: 'Greeting', alt_text: 'Wave', description: 'PRIVATE',
++                             localizations: languages.index_with { |language| { display_name: "Name #{language}", alt_text: "Alt #{language}" } },
++                             source_url: 'https://art.example/1', based_on_uri: 'https://private.example/parent', copy_permission: :deny,
++                             license_url: 'https://license.example/1', license_text: 'License text', brightness: :dark)
++  end
++  let(:actor) { Fabricate(:account, display_name: ':cat_wave:') }
++  let(:status) { Fabricate(:status, account: actor, text: ':cat_wave:') }
++  let(:reaction) { Fabricate(:status_reaction, name: emoji.shortcode, custom_emoji: emoji) }
++
++  def documents
++    # Each distribution worker fetches its own record. Account and Status
++    # memoize their emoji lists on that instance for the rest of a delivery.
++    [
++      serialized_record_json(emoji, ActivityPub::EmojiSerializer, adapter: ActivityPub::Adapter),
++      serialized_record_json(Status.find(status.id), ActivityPub::NoteSerializer, adapter: ActivityPub::Adapter),
++      serialized_record_json(Account.find(actor.id), ActivityPub::ActorSerializer, adapter: ActivityPub::Adapter),
++      serialized_record_json(reaction.reload, described_class, adapter: ActivityPub::Adapter),
++      serialized_record_json(reaction, ActivityPub::UndoEmojiReactionSerializer, adapter: ActivityPub::Adapter),
++    ]
++  end
++
++  def emoji_in(document)
++    payload = document['type'] == 'Undo' ? document.fetch('object') : document
++    return payload if payload['type'] == 'Emoji'
++
++    as_array(payload.fetch('tag')).find { |item| item['type'] == 'Emoji' }
++  end
++
++  def check_context_and_tag(document, expected)
++    expect(document['@context'].last).to include('toot' => 'http://joinmastodon.org/ns#', 'Emoji' => 'toot:Emoji', **ContextHelper::EMOJI_METADATA)
++    tag = emoji_in(document)
++    expect(tag.except('@context')).to eq(expected.except('@context'))
++    expect(document.to_json).to_not match(%r{PRIVATE|private.example/parent|createdById|updatedById})
++    expect(tag.fetch('icon')).to_not have_key('summary')
++    if emoji.display_name
++      expect(tag['labelMap'].keys).to match_array(languages)
++      expect(tag['alternateNameMap'].keys).to match_array(languages)
++    else
++      expect(tag.except('@context').keys).to contain_exactly('name', 'id', 'type', 'icon', 'updated')
++    end
++  end
++
++  def import_snapshot(document, cache)
++    item = emoji_in(compact(document))
++    ActivityPub::Parser::CustomEmojiParser.new(item).metadata.assign_to(cache)
++    cache.save!
++  end
++
++  def receive_document(document, cache)
++    import_snapshot(document, cache)
++    expect(cache.reload).to have_attributes(display_name: emoji.display_name, alt_text: emoji.alt_text, localizations: emoji.localizations,
++                                            brightness: emoji.brightness, copy_permission: emoji.copy_permission, source_url: emoji.source_url,
++                                            license_url: emoji.license_url, license_text: emoji.license_text, disabled: true, description: 'Kept')
++  end
++
++  it 'round trips the public snapshot and its removal on each delivery path' do
++    cache = Fabricate(:custom_emoji, domain: 'remote.example', shortcode: 'cat_wave', disabled: true, description: 'Kept')
++    initial = documents
++    expect(initial[2]['@context'].last).to include('schema' => 'http://schema.org#')
++    expect(initial[3]).to include('type' => 'EmojiReact', 'content' => ':cat_wave:')
++    initial.each do |document|
++      check_context_and_tag(document, initial.first)
++      receive_document(document, cache)
++    end
++
++    emoji.update!(localizations: languages.index_with { { display_name: nil, alt_text: nil } }, display_name: nil, alt_text: nil,
++                  source_url: nil, license_url: nil, license_text: nil, copy_permission: :unspecified, brightness: :unspecified)
++    cleared = documents
++    cleared.each_with_index do |document, index|
++      check_context_and_tag(document, cleared.first)
++      import_snapshot(initial.fetch(index), cache)
++      receive_document(document, cache)
++    end
++  end
++
++  it 'retains the emoji context but does not invent a custom tag for Unicode' do
++    result = serialized_record_json(Fabricate(:status_reaction), described_class, adapter: ActivityPub::Adapter)
++    expect(result['@context'].last).to include('EmojiReact' => 'litepub:EmojiReact', **ContextHelper::EMOJI_METADATA)
++    expect(result['content']).to eq('👍')
++    expect(result).to_not have_key('tag')
++  end
++end
+diff --git a/spec/services/react_service_spec.rb b/spec/services/react_service_spec.rb
+index 45f2ab6..f429850 100644
+--- a/spec/services/react_service_spec.rb
++++ b/spec/services/react_service_spec.rb
+@@ -22,6 +22,20 @@ RSpec.describe ReactService do
+     expect(activity).to include('content' => ":#{emoji.shortcode}:", 'tag' => [a_hash_including('type' => 'Emoji', 'name' => ":#{emoji.shortcode}:", 'icon' => a_hash_including('url' => be_present))])
+   end
+ 
++  it 'delivers a copy-denied emoji to the same recipients without exposing private data' do
++    emoji = Fabricate(:custom_emoji, copy_permission: :deny, description: 'PRIVATE', localizations: { 'en-GB' => { display_name: 'Hello' } })
++    described_class.new.call(reacting_account, status, emoji.shortcode)
++
++    jobs = ActivityPub::DeliveryWorker.jobs.pluck('args')
++    expect(jobs.map(&:last)).to contain_exactly(remote_author.inbox_url, remote_follower.shared_inbox_url)
++    jobs.each do |json, _id, _inbox|
++      payload = JSON.parse(json)
++      expect(payload.dig('tag', 0)).to include('copyPermission' => 'deny', 'labelMap' => { 'en-GB' => 'Hello' })
++      expect(payload['@context'].last).to include(**ContextHelper::EMOJI_METADATA)
++      expect(json).to_not include('PRIVATE')
++    end
++  end
++
+   it 'does not deliver again when the same reaction is requested twice' do
+     described_class.new.call(reacting_account, status, '👍')
+     expect { call }.to_not change(ActivityPub::DeliveryWorker.jobs, :size)

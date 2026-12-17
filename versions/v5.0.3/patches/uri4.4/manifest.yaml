@@ -1,0 +1,85 @@
+inherits: v5.0.1+uri4.3
+
+features:
+  custom-emoji-metadata.admin:
+    name: Custom Emoji Metadata Administration
+    description: |
+      관리 화면과 API에서 에모지와 번역을 편집하고 원격 에모지를 복제하거나 갱신합니다.
+    dependencies:
+      - custom-emoji-metadata.federation
+    dev-dependencies: []
+  custom-emoji-metadata.admin+locales:
+    name: Custom Emoji Metadata Administration Locales
+    description: |
+      에모지 관리 화면, API 및 OAuth 권한 안내에 한국어 번역을 추가합니다.
+    dependencies:
+      - custom-emoji-metadata.admin
+    dev-dependencies: []
+  custom-emoji-metadata.federation:
+    name: Custom Emoji Metadata Federation
+    description: |
+      ActivityPub으로 에모지 메타데이터를 주고받고 원격 캐시를 갱신합니다.
+    dependencies:
+      - custom-emoji-metadata.server
+    dev-dependencies: []
+  custom-emoji-metadata.migrations:
+    name: Custom Emoji Metadata Migrations
+    description: |
+      에모지 메타데이터와 언어별 번역, 임시 이미지 업로드를 저장하는 열과 테이블을 추가합니다.
+    dependencies: []
+    dev-dependencies: []
+  custom-emoji-metadata.server:
+    name: Custom Emoji Metadata Server
+    description: |
+      커스텀 에모지의 표시 이름, 대체 텍스트, 출처와 이용 조건을 검증하고 공개 API로 제공합니다.
+    dependencies:
+      - custom-emoji-metadata.migrations
+      - custom-locales
+    dev-dependencies: []
+  custom-emoji-metadata.server+locales:
+    name: Custom Emoji Metadata Server Locales
+    description: |
+      에모지 메타데이터 검증과 복제 오류에 한국어 번역을 추가합니다.
+    dependencies:
+      - custom-emoji-metadata.server
+    dev-dependencies: []
+  custom-emoji-metadata.web:
+    name: Custom Emoji Metadata Web
+    description: |
+      언어별 이름과 대체 텍스트, 검색어, 상세 정보 및 테마별 윤곽선을 웹에 적용합니다.
+    dependencies:
+      - custom-emoji-metadata.server
+      - custom-emoji-aspect-ratio
+    dev-dependencies: []
+  custom-emoji-metadata.web+locales:
+    name: Custom Emoji Metadata Web Locales
+    description: |
+      이용자 화면의 에모지 상세 정보와 안내 문구에 한국어 번역을 추가합니다.
+    dependencies:
+      - custom-emoji-metadata.web
+    dev-dependencies: []
+  inline-emoji-input+custom-emoji-metadata:
+    name: Inline Emoji Input + Custom Emoji Metadata
+    description: |
+      입력란의 에모지에 크기, 밝기와 번역을 반영하고 원래 숏코드를 보존합니다.
+    dependencies:
+      - inline-emoji-input
+      - custom-emoji-metadata.web
+    dev-dependencies: []
+  status-reactions.server+custom-emoji-metadata:
+    name: Status Reactions Server + Custom Emoji Metadata
+    description: |
+      게시물 반응의 연합 수신, API와 알림에 에모지 메타데이터를 적용합니다.
+    dependencies:
+      - status-reactions.server
+      - custom-emoji-metadata.federation
+    dev-dependencies: []
+  status-reactions.web+custom-emoji-metadata:
+    name: Status Reactions Web + Custom Emoji Metadata
+    description: |
+      게시물 반응과 알림에서 에모지의 크기, 밝기와 번역을 반영합니다.
+    dependencies:
+      - status-reactions.web+custom-emoji-aspect-ratio
+      - status-reactions.server+custom-emoji-metadata
+      - custom-emoji-metadata.web
+    dev-dependencies: []

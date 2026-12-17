@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 01:59:31 +0900
+Subject: [PATCH] Translate custom emoji validation and copy errors into Korean
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/config/locales/custom/custom-emoji-metadata.server/ko.yml b/config/locales/custom/custom-emoji-metadata.server/ko.yml
+new file mode 100644
+index 0000000..a6b7331
+--- /dev/null
++++ b/config/locales/custom/custom-emoji-metadata.server/ko.yml
+@@ -0,0 +1,16 @@
++---
++ko:
++  activerecord:
++    errors:
++      models:
++        custom_emoji:
++          attributes:
++            localizations:
++              invalid: 유효한 언어 태그를 중복 없이 입력하십시오.
++            related_links:
++              invalid: HTTP 또는 HTTPS URL만 입력하십시오.
++  admin:
++    custom_emojis:
++      copy_denied: 원본 서버에서 이 에모지의 복제를 허용하지 않습니다.
++      copy_skipped: '%{shortcodes} 에모지를 복제하지 못했습니다.'
++      invalid_target: 이 에모지에는 해당 작업을 수행할 수 없습니다.

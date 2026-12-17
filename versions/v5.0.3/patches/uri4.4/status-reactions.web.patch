@@ -1,0 +1,2163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Fri, 11 Dec 2026 02:33:16 +0900
+Subject: [PATCH] Add status reactions, notifications, and reactor lists to the
+ web interface
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/actions/interactions_typed.ts b/app/javascript/mastodon/actions/interactions_typed.ts
+index 1350b4b..0a1ef3e 100644
+--- a/app/javascript/mastodon/actions/interactions_typed.ts
++++ b/app/javascript/mastodon/actions/interactions_typed.ts
+@@ -5,6 +5,8 @@ import {
+   apiUnreblog,
+   apiRevokeQuote,
+   apiGetQuotes,
++  apiGetStatusReactions,
++  apiSetStatusReaction,
+ } from '@/mastodon/api/interactions';
+ import type { MediaAttachmentType } from '@/mastodon/api_types/media_attachments';
+ import { browserHistory } from '@/mastodon/components/router';
+@@ -23,9 +25,14 @@ import { boostModal, deleteModal } from '../initial_state';
+ import { selectComposerIsChanged } from '../reducers/slices/composer';
+ import { selectStatusInteractions } from '../selectors/statuses';
+ 
++import { fetchRelationships } from './accounts';
+ import { showAlert, showGenericAlert } from './alerts';
+ import { replyComposeById, quoteComposeById } from './compose_typed';
+-import { importFetchedStatus, importFetchedStatuses } from './importer';
++import {
++  importFetchedAccounts,
++  importFetchedStatus,
++  importFetchedStatuses,
++} from './importer';
+ import {
+   bookmark,
+   favourite,
+@@ -43,6 +50,25 @@ import {
+   undoStatusTranslation,
+   unmuteStatus,
+ } from './statuses';
++import { deleteFromTimelines } from './timelines';
++
++export const setStatusReaction = createDataLoadingThunk(
++  'status/setReaction',
++  ({
++    statusId,
++    name,
++    remove,
++  }: {
++    statusId: string;
++    name: string;
++    remove: boolean;
++  }) => apiSetStatusReaction(statusId, name, remove),
++  (data, { dispatch, actionArg, discardLoadData }) => {
++    if (data) dispatch(importFetchedStatus(data));
++    else dispatch(deleteFromTimelines(actionArg.statusId));
++    return discardLoadData;
++  },
++);
+ 
+ export type StatusInteractionIntent =
+   | 'bookmark'
+@@ -407,6 +433,29 @@ export const revokeQuote = createDataLoadingThunk(
+   },
+ );
+ 
++export const fetchStatusReactions = createDataLoadingThunk(
++  'status/fetchReactions',
++  apiGetStatusReactions,
++  ({ entries, next }, { dispatch }) => {
++    const accounts = entries.map(({ account }) => account);
++    dispatch(importFetchedAccounts(accounts));
++    dispatch(fetchRelationships(accounts.map(({ id }) => id)));
++    return {
++      items: entries.map(({ id, account }) => ({ id, accountId: account.id })),
++      next,
++    };
++  },
++  {
++    condition: ({ statusId, emoji, next }, { getState }) => {
++      const lists = getState().user_lists;
++      return (
++        !lists.getIn(['reacted_by', statusId, emoji, 'isLoading']) &&
++        (!next || next === lists.getIn(['reacted_by', statusId, emoji, 'next']))
++      );
++    },
++  },
++);
++
+ export const fetchQuotes = createDataLoadingThunk(
+   'status/fetch_quotes',
+   async ({ statusId, next }: { statusId: string; next?: string }) => {
+diff --git a/app/javascript/mastodon/actions/notification_groups.ts b/app/javascript/mastodon/actions/notification_groups.ts
+index 8fc2f0d..0eb2255 100644
+--- a/app/javascript/mastodon/actions/notification_groups.ts
++++ b/app/javascript/mastodon/actions/notification_groups.ts
+@@ -104,7 +104,7 @@ function dispatchAssociatedRecords(
+ }
+ 
+ function selectNotificationGroupedTypes(state: RootState) {
+-  const types: NotificationType[] = ['favourite', 'reblog'];
++  const types: NotificationType[] = ['favourite', 'reaction', 'reblog'];
+ 
+   if (selectSettingsNotificationsGroupFollows(state)) types.push('follow');
+ 
+diff --git a/app/javascript/mastodon/api/interactions.ts b/app/javascript/mastodon/api/interactions.ts
+index 36aaeef..f352b94 100644
+--- a/app/javascript/mastodon/api/interactions.ts
++++ b/app/javascript/mastodon/api/interactions.ts
+@@ -1,5 +1,8 @@
+ import api, { apiRequestPost, getLinks } from 'mastodon/api';
+-import type { ApiStatusJSON } from 'mastodon/api_types/statuses';
++import type {
++  ApiStatusJSON,
++  ApiStatusReactionEntryJSON,
++} from 'mastodon/api_types/statuses';
+ import type { StatusVisibility } from 'mastodon/models/status';
+ 
+ export const apiReblog = (statusId: string, visibility: StatusVisibility) =>
+@@ -10,11 +13,42 @@ export const apiReblog = (statusId: string, visibility: StatusVisibility) =>
+ export const apiUnreblog = (statusId: string) =>
+   apiRequestPost<ApiStatusJSON>(`v1/statuses/${statusId}/unreblog`);
+ 
++export async function apiSetStatusReaction(
++  statusId: string,
++  name: string,
++  remove: boolean,
++) {
++  const action = remove ? 'unreact' : 'react';
++  const response = await api().post<ApiStatusJSON>(
++    `/api/v1/statuses/${statusId}/${action}/${encodeURIComponent(name)}`,
++  );
++  return response.status === 204 ? null : response.data;
++}
++
+ export const apiRevokeQuote = (quotedStatusId: string, statusId: string) =>
+   apiRequestPost<ApiStatusJSON>(
+     `v1/statuses/${quotedStatusId}/quotes/${statusId}/revoke`,
+   );
+ 
++export async function apiGetStatusReactions({
++  statusId,
++  emoji,
++  next,
++}: {
++  statusId: string;
++  emoji: string;
++  next?: string;
++}) {
++  const response = await api().get<ApiStatusReactionEntryJSON[]>(
++    next ?? `/api/v1/statuses/${statusId}/reactions`,
++    next ? undefined : { params: { emoji } },
++  );
++  return {
++    entries: response.data,
++    next: getLinks(response).refs.find((link) => link.rel === 'next')?.uri,
++  };
++}
++
+ export const apiGetQuotes = async (statusId: string, url?: string) => {
+   const response = await api().request<ApiStatusJSON[]>({
+     method: 'GET',
+diff --git a/app/javascript/mastodon/api_types/notifications.ts b/app/javascript/mastodon/api_types/notifications.ts
+index a06aab7..04a06fc 100644
+--- a/app/javascript/mastodon/api_types/notifications.ts
++++ b/app/javascript/mastodon/api_types/notifications.ts
+@@ -5,13 +5,19 @@ import type { AccountWarningAction } from 'mastodon/models/notification_group';
+ import type { ApiAccountJSON } from './accounts';
+ import type { ApiCollectionJSON } from './collections';
+ import type { ApiReportJSON } from './reports';
+-import type { ApiStatusJSON } from './statuses';
++import type { ApiStatusJSON, ApiStatusReactionJSON } from './statuses';
++
++export type NotificationReactionEmoji = Pick<
++  ApiStatusReactionJSON,
++  'name' | 'url' | 'static_url'
++>;
+ 
+ // See app/model/notification.rb
+ export const allNotificationTypes: NotificationType[] = [
+   'follow',
+   'follow_request',
+   'favourite',
++  'reaction',
+   'reblog',
+   'mention',
+   'quote',
+@@ -39,6 +45,7 @@ export type NotificationWithStatusType =
+ 
+ export type NotificationType =
+   | NotificationWithStatusType
++  | 'reaction'
+   | 'follow'
+   | 'follow_request'
+   | 'moderation_warning'
+@@ -78,6 +85,18 @@ interface NotificationWithStatusJSON extends BaseNotificationJSON {
+   status: ApiStatusJSON | null;
+ }
+ 
++interface ReactionNotificationWithStatusJSON extends BaseNotificationJSON {
++  type: 'reaction';
++  status: ApiStatusJSON | null;
++  reaction: NotificationReactionEmoji | null;
++}
++
++interface ReactionNotificationGroupWithStatusJSON extends BaseNotificationGroupJSON {
++  type: 'reaction';
++  status_id: string | null;
++  reaction?: NotificationReactionEmoji | null;
++}
++
+ interface ReportNotificationGroupJSON extends BaseNotificationGroupJSON {
+   type: 'admin.report';
+   report: ApiReportJSON;
+@@ -170,6 +189,7 @@ export type ApiNotificationJSON =
+   | SimpleNotificationJSON
+   | ReportNotificationJSON
+   | AccountRelationshipSeveranceNotificationJSON
++  | ReactionNotificationWithStatusJSON
+   | NotificationWithStatusJSON
+   | ModerationWarningNotificationJSON
+   | AddedToCollectionNotificationJSON
+@@ -179,6 +199,7 @@ export type ApiNotificationGroupJSON =
+   | SimpleNotificationGroupJSON
+   | ReportNotificationGroupJSON
+   | AccountRelationshipSeveranceNotificationGroupJSON
++  | ReactionNotificationGroupWithStatusJSON
+   | NotificationGroupWithStatusJSON
+   | ModerationWarningNotificationGroupJSON
+   | AnnualReportNotificationGroupJSON
+diff --git a/app/javascript/mastodon/api_types/statuses.ts b/app/javascript/mastodon/api_types/statuses.ts
+index a60698b..7e31f85 100644
+--- a/app/javascript/mastodon/api_types/statuses.ts
++++ b/app/javascript/mastodon/api_types/statuses.ts
+@@ -82,6 +82,27 @@ export interface ApiFilterResultJSON {
+   status_matches: string[];
+ }
+ 
++export interface ApiStatusReactionJSON {
++  name: string;
++  count: number;
++  me?: boolean;
++  url?: string;
++  static_url?: string;
++}
++
++export type ApiStatusReactionEntryJSON = Pick<
++  ApiStatusReactionJSON,
++  'name' | 'url' | 'static_url'
++> & {
++  id: string;
++  account: ApiAccountJSON;
++};
++
++export interface StatusReactionEntry {
++  id: string;
++  accountId: string;
++}
++
+ export interface ApiStatusJSON {
+   id: string;
+   created_at: string;
+@@ -96,6 +117,8 @@ export interface ApiStatusJSON {
+   replies_count: number;
+   reblogs_count: number;
+   favourites_count: number;
++  reactions?: ApiStatusReactionJSON[];
++  reactions_count?: number;
+   quotes_count: number;
+   edited_at?: string;
+ 
+diff --git a/app/javascript/mastodon/components/__tests__/reaction_emoji-test.tsx b/app/javascript/mastodon/components/__tests__/reaction_emoji-test.tsx
+new file mode 100644
+index 0000000..a8a0e1e
+--- /dev/null
++++ b/app/javascript/mastodon/components/__tests__/reaction_emoji-test.tsx
+@@ -0,0 +1,51 @@
++import { fireEvent, render, screen } from '@/testing/rendering';
++
++import { AnimateEmojiContext, AnimateEmojiProvider } from '../emoji/context';
++import { ReactionEmoji } from '../reaction_emoji';
++
++const reaction = {
++  name: 'party@remote.example',
++  url: 'https://example.com/party.gif',
++  staticUrl: 'https://example.com/party.png',
++};
++
++describe('<ReactionEmoji />', () => {
++  it('renders the animated URL when animation is enabled', () => {
++    render(
++      <AnimateEmojiContext.Provider value>
++        <ReactionEmoji {...reaction} />
++      </AnimateEmojiContext.Provider>,
++    );
++
++    expect(screen.getByRole('img').getAttribute('src')).toBe(reaction.url);
++  });
++
++  it('renders the static URL when animation is disabled', () => {
++    render(
++      <AnimateEmojiContext.Provider value={false}>
++        <ReactionEmoji {...reaction} />
++      </AnimateEmojiContext.Provider>,
++    );
++
++    expect(screen.getByRole('img').getAttribute('src')).toBe(
++      reaction.staticUrl,
++    );
++  });
++
++  it('animates on hover when GIF autoplay is disabled', () => {
++    render(
++      <AnimateEmojiProvider as='span' data-testid='emoji-wrapper'>
++        <ReactionEmoji {...reaction} />
++      </AnimateEmojiProvider>,
++    );
++
++    const wrapper = screen.getByTestId('emoji-wrapper');
++    const image = screen.getByRole('img');
++
++    expect(image.getAttribute('src')).toBe(reaction.staticUrl);
++    fireEvent.mouseEnter(wrapper);
++    expect(image.getAttribute('src')).toBe(reaction.url);
++    fireEvent.mouseLeave(wrapper);
++    expect(image.getAttribute('src')).toBe(reaction.staticUrl);
++  });
++});
+diff --git a/app/javascript/mastodon/components/reaction_emoji.tsx b/app/javascript/mastodon/components/reaction_emoji.tsx
+new file mode 100644
+index 0000000..ac526e7
+--- /dev/null
++++ b/app/javascript/mastodon/components/reaction_emoji.tsx
+@@ -0,0 +1,39 @@
++import type { FC } from 'react';
++import { useContext } from 'react';
++
++import { isUnicodeEmoji } from '@/mastodon/features/emoji/utils';
++
++import { Emoji } from './emoji';
++import { AnimateEmojiContext } from './emoji/context';
++
++interface ReactionEmojiProps {
++  name: string;
++  url?: string;
++  staticUrl?: string;
++}
++
++export const ReactionEmoji: FC<ReactionEmojiProps> = ({
++  name,
++  url,
++  staticUrl,
++}) => {
++  const animate = useContext(AnimateEmojiContext);
++  const unicode = isUnicodeEmoji(name);
++  const src = animate ? (url ?? staticUrl) : (staticUrl ?? url);
++
++  if (!unicode && src) {
++    const shortcode = `:${name}:`;
++
++    return (
++      <img
++        src={src}
++        alt={shortcode}
++        title={shortcode}
++        className='emojione custom-emoji'
++        loading='lazy'
++      />
++    );
++  }
++
++  return <Emoji code={unicode ? name : `:${name}:`} />;
++};
+diff --git a/app/javascript/mastodon/components/status/action_bar.tsx b/app/javascript/mastodon/components/status/action_bar.tsx
+index d4b9243..705551f 100644
+--- a/app/javascript/mastodon/components/status/action_bar.tsx
++++ b/app/javascript/mastodon/components/status/action_bar.tsx
+@@ -39,6 +39,11 @@ import {
+   StatusLikeBurstActiveIcon,
+   StatusLikeBurstIcon,
+ } from './like_burst_icon';
++import {
++  StatusReactionButton,
++  StatusReactions,
++  useStatusReaction,
++} from './reactions';
+ import classes from './styles.module.scss';
+ 
+ interface StatusActionBarProps {
+@@ -55,6 +60,12 @@ export const StatusActionBar: React.FC<StatusActionBarProps> = ({
+   withCounters,
+ }) => {
+   const status = useAccountStatus(statusId);
++  const reaction = useStatusReaction(
++    statusId,
++    status?.reactions,
++    status?.account.id,
++    status?.uri,
++  );
+   const reblogStatus = useAccountStatus(reblogId);
+ 
+   const { reply, like, bookmark } = useStatusIcons(statusId);
+@@ -91,62 +102,80 @@ export const StatusActionBar: React.FC<StatusActionBarProps> = ({
+     status.visibility === 'public' || status.visibility === 'unlisted';
+ 
+   return (
+-    <div className={classes.actions}>
+-      <Button
+-        size='sm'
+-        clipPadding
+-        variant='ghost'
+-        leadingIcon={reply.icon}
+-        onClick={reply.action}
+-        tooltip={{ type: 'label', text: reply.title }}
+-      >
+-        {withCounters && <AnimatedNumber value={reply.counter ?? 0} />}
+-      </Button>
+-
+-      <StatusReblogButton statusId={statusId}>
+-        {withCounters && <AnimatedNumber value={status.reblogs_count} />}
+-      </StatusReblogButton>
+-
+-      <ToggleButton
+-        size='sm'
+-        variant='ghost'
+-        active={like.active}
+-        tooltip={{ type: 'label', text: like.title }}
+-        leadingIcon={
+-          like.active ? StatusLikeBurstActiveIcon : StatusLikeBurstIcon
++    <>
++      <StatusReactions
++        reactions={status.reactions}
++        reaction={reaction}
++        remoteStatus={status.account.acct.includes('@')}
++        emptyButton={
++          <StatusReactionButton
++            reaction={reaction}
++            compact
++            count={status.reactions_count ?? 0}
++          />
+         }
+-        onClick={handleLikeClick}
+-        data-like-burst={likeBurst || undefined}
+-        onAnimationEnd={handleLikeAnimationEnd}
+-        className={classes.actionsButtonGap}
+-      >
+-        {withCounters && <AnimatedNumber value={like.counter ?? 0} />}
+-      </ToggleButton>
++      />
++      <div className={classes.actions}>
++        <Button
++          size='sm'
++          clipPadding
++          variant='ghost'
++          leadingIcon={reply.icon}
++          onClick={reply.action}
++          tooltip={{ type: 'label', text: reply.title }}
++        >
++          {withCounters && <AnimatedNumber value={reply.counter ?? 0} />}
++        </Button>
+ 
+-      {isPublic && (
+-        <ShareIconButton
++        <StatusReblogButton statusId={statusId}>
++          {withCounters && <AnimatedNumber value={status.reblogs_count} />}
++        </StatusReblogButton>
++
++        <ToggleButton
+           size='sm'
+           variant='ghost'
+-          value={status.url ?? status.uri}
++          active={like.active}
++          tooltip={{ type: 'label', text: like.title }}
++          leadingIcon={
++            like.active ? StatusLikeBurstActiveIcon : StatusLikeBurstIcon
++          }
++          onClick={handleLikeClick}
++          data-like-burst={likeBurst || undefined}
++          onAnimationEnd={handleLikeAnimationEnd}
++        >
++          {withCounters && <AnimatedNumber value={like.counter ?? 0} />}
++        </ToggleButton>
++
++        <StatusReactionButton
++          reaction={reaction}
++          count={status.reactions_count ?? 0}
+         />
+-      )}
+ 
+-      <ToggleIconButton
+-        size='sm'
+-        variant='ghost'
+-        active={bookmark.active}
+-        icon={bookmark.icon}
+-        onClick={bookmark.action}
+-      >
+-        {bookmark.title}
+-      </ToggleIconButton>
++        {isPublic && (
++          <ShareIconButton
++            size='sm'
++            variant='ghost'
++            value={status.url ?? status.uri}
++          />
++        )}
+ 
+-      <StatusActionMenu
+-        status={status}
+-        reblogStatus={reblogStatus}
+-        withDismiss={withDismiss}
+-      />
+-    </div>
++        <ToggleIconButton
++          size='sm'
++          variant='ghost'
++          active={bookmark.active}
++          icon={bookmark.icon}
++          onClick={bookmark.action}
++        >
++          {bookmark.title}
++        </ToggleIconButton>
++
++        <StatusActionMenu
++          status={status}
++          reblogStatus={reblogStatus}
++          withDismiss={withDismiss}
++        />
++      </div>
++    </>
+   );
+ };
+ 
+diff --git a/app/javascript/mastodon/components/status/meta.tsx b/app/javascript/mastodon/components/status/meta.tsx
+index 4e91e5e..1a3afc4 100644
+--- a/app/javascript/mastodon/components/status/meta.tsx
++++ b/app/javascript/mastodon/components/status/meta.tsx
+@@ -115,6 +115,18 @@ export const StatusMeta: React.FC<{
+             />
+           </Link>
+         </li>
++        <li>
++          <Link to={`${baseStatusLink}/reactions`}>
++            <FormattedMessage
++              id='status.reactions_count'
++              defaultMessage='{count, plural, one {{counter} reaction} other {{counter} reactions}}'
++              values={{
++                count: status.reactions_count ?? 0,
++                counter: <AnimatedNumber value={status.reactions_count ?? 0} />,
++              }}
++            />
++          </Link>
++        </li>
+       </ul>
+     </div>
+   );
+diff --git a/app/javascript/mastodon/components/status/reactions.test.tsx b/app/javascript/mastodon/components/status/reactions.test.tsx
+new file mode 100644
+index 0000000..16eb5ee
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/reactions.test.tsx
+@@ -0,0 +1,79 @@
++import { openModal } from '@/mastodon/actions/modal';
++import type { ApiStatusReactionJSON } from '@/mastodon/api_types/statuses';
++import type * as Store from '@/mastodon/store';
++import { fireEvent, render, screen } from '@/testing/rendering';
++
++import {
++  StatusReactionButton,
++  StatusReactions,
++  useStatusReaction,
++} from './reactions';
++
++const { dispatch } = vi.hoisted(() => ({ dispatch: vi.fn() }));
++vi.mock('@/mastodon/store', async (original) => ({
++  ...(await original<typeof Store>()),
++  useAppDispatch: () => dispatch,
++}));
++
++const items = [
++  { name: 'first', count: 1, url: '/first.png' },
++  { name: 'second', count: 3, url: '/second.png' },
++  { name: 'third@remote.example', count: 1, url: '/third.png' },
++];
++
++const Reactions = ({ entries }: { entries: ApiStatusReactionJSON[] }) => {
++  const reaction = useStatusReaction(
++    '1',
++    entries,
++    '2',
++    'https://example.org/posts/1',
++  );
++  return (
++    <>
++      <StatusReactions
++        reactions={entries}
++        reaction={reaction}
++        remoteStatus
++        emptyButton={
++          <StatusReactionButton reaction={reaction} count={0} compact />
++        }
++      />
++      <StatusReactionButton reaction={reaction} count={entries.length} />
++    </>
++  );
++}
++
++beforeEach(() => {
++  dispatch.mockClear();
++  vi.stubGlobal('matchMedia', () => ({ matches: true }));
++});
++afterEach(() => vi.unstubAllGlobals());
++
++test('orders positive counts from highest to lowest, preserving ties', () => {
++  render(<Reactions entries={[...items, { name: 'empty', count: 0 }]} />);
++  expect(
++    screen
++      .getAllByRole('listitem')
++      .map((li) => li.querySelector('button')?.value),
++  ).toEqual(['second', 'first', 'third@remote.example']);
++});
++
++test('guest clicks on the action, empty trigger, or remote emoji all prompt sign-in', () => {
++  const view = render(<Reactions entries={[]} />, { signedIn: false });
++  for (const button of screen.getAllByRole('button', { name: 'Add reaction' }))
++    fireEvent.click(button);
++  view.rerender(<Reactions entries={items} />);
++  fireEvent.click(screen.getByAltText(':third@remote.example:'));
++  expect(dispatch.mock.calls).toEqual(
++    Array.from({ length: 3 }, () => [
++      openModal({
++        modalType: 'INTERACTION',
++        modalProps: {
++          intent: 'react',
++          accountId: '2',
++          url: 'https://example.org/posts/1',
++        },
++      }),
++    ]),
++  );
++});
+diff --git a/app/javascript/mastodon/components/status/reactions.tsx b/app/javascript/mastodon/components/status/reactions.tsx
+new file mode 100644
+index 0000000..c76be5c
+--- /dev/null
++++ b/app/javascript/mastodon/components/status/reactions.tsx
+@@ -0,0 +1,313 @@
++import { useCallback, useState } from 'react';
++
++import { FormattedMessage, useIntl } from 'react-intl';
++
++import { PlusIcon, SmileyIcon } from '@phosphor-icons/react';
++import type { SpringValue } from '@react-spring/web';
++import { animated, easings, to, useTransition } from '@react-spring/web';
++
++import { setStatusReaction } from '@/mastodon/actions/interactions_typed';
++import { openModal } from '@/mastodon/actions/modal';
++import type { ApiStatusReactionJSON } from '@/mastodon/api_types/statuses';
++import { AnimatedNumber } from '@/mastodon/components/animated_number';
++import { IconButton, ToggleButton } from '@/mastodon/components/button';
++import { AnimateEmojiProvider } from '@/mastodon/components/emoji/context';
++import type { OnEmojiPick } from '@/mastodon/components/emoji/picker';
++import {
++  EmojiDropdown,
++  emojiToString,
++} from '@/mastodon/components/emoji/picker';
++import { iconWeight } from '@/mastodon/components/icon';
++import { Popover } from '@/mastodon/components/popover';
++import { ReactionEmoji } from '@/mastodon/components/reaction_emoji';
++import { useIdentity } from '@/mastodon/identity_context';
++import { useAppDispatch } from '@/mastodon/store';
++
++import classes from './styles.module.scss';
++
++type BounceTarget = 'action' | { emoji: string };
++
++export function sortedReactions(reactions?: ApiStatusReactionJSON[]) {
++  return (
++    reactions
++      ?.filter(({ count }) => count > 0)
++      .sort((a, b) => b.count - a.count) ?? []
++  );
++}
++
++export const StatusReactions = ({
++  reactions,
++  reaction,
++  remoteStatus,
++  emptyButton,
++}: {
++  reactions?: ApiStatusReactionJSON[];
++  reaction: ReturnType<typeof useStatusReaction>;
++  remoteStatus: boolean;
++  emptyButton: React.ReactNode;
++}) => {
++  const visible = sortedReactions(reactions);
++  const transitions = useTransition(visible, {
++    keys: (item) => item.name,
++    initial: { entrance: 1, opacity: 1 },
++    from: { entrance: 0, opacity: 1 },
++    enter: { entrance: 1, opacity: 1, config: { duration: 280 } },
++    leave: {
++      opacity: 0,
++      config: { duration: 160, easing: easings.easeOutQuad },
++    },
++    immediate: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
++  });
++
++  return (
++    <>
++      <ul className={classes.reactionSummary}>
++        {transitions(({ entrance, opacity }, item) => (
++          <animated.li
++            style={{
++              opacity,
++              scale: to(
++                [entrance.to([0, 0.45, 1], [1, 1.08, 1]), opacity],
++                (size, alpha) => size * (0.92 + 0.08 * alpha),
++              ),
++            }}
++            inert={!visible.includes(item)}
++          >
++            <StatusReactionPill
++              item={item}
++              reaction={reaction}
++              entrance={entrance}
++              remoteStatus={remoteStatus}
++            />
++          </animated.li>
++        ))}
++      </ul>
++      {emptyButton}
++    </>
++  );
++};
++
++const StatusReactionPill = ({
++  item,
++  reaction,
++  entrance,
++  remoteStatus,
++}: {
++  item: ApiStatusReactionJSON;
++  reaction: ReturnType<typeof useStatusReaction>;
++  entrance: SpringValue<number>;
++  remoteStatus: boolean;
++}) => {
++  const { name, me, url, static_url, count } = item;
++  const { submit, active, disabled } = reaction;
++  const handleClick = useCallback(() => {
++    submit(name, !!me, entrance.isAnimating ? undefined : { emoji: name });
++  }, [submit, name, me, entrance]);
++  return (
++    <ToggleButton
++      size='sm'
++      variant='ghost'
++      value={name}
++      active={!!me}
++      disabled={
++        disabled ||
++        (reaction.signedIn &&
++          !me &&
++          (active || (remoteStatus && name.includes('@'))))
++      }
++      onClick={handleClick}
++    >
++      <AnimateEmojiProvider
++        as='span'
++        className={classes.reactionEmoji}
++        data-bounce={
++          (me &&
++            typeof reaction.bounceTarget === 'object' &&
++            reaction.bounceTarget.emoji === name) ||
++          undefined
++        }
++        onAnimationEnd={reaction.finishAnimation}
++      >
++        <ReactionEmoji name={name} url={url} staticUrl={static_url} />
++      </AnimateEmojiProvider>
++      <AnimatedNumber value={count} />
++      {me && (
++        <span className='sr-only'>
++          <FormattedMessage
++            id='status.your_reaction'
++            defaultMessage='Your reaction'
++          />
++        </span>
++      )}
++    </ToggleButton>
++  );
++};
++
++export function useStatusReaction(
++  statusId: string,
++  reactions: ApiStatusReactionJSON[] | undefined,
++  accountId: string | undefined,
++  uri: string | undefined,
++) {
++  const intl = useIntl();
++  const { signedIn } = useIdentity();
++  const dispatch = useAppDispatch();
++  const mine = reactions?.find(({ me }) => me);
++  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
++  const close = useCallback(() => {
++    setAnchor(null);
++  }, []);
++  const [pending, setPending] = useState(false);
++  const [bounceTarget, setBounceTarget] = useState<BounceTarget>();
++  const finishAnimation = useCallback(() => {
++    setBounceTarget(undefined);
++  }, []);
++  const label = mine
++    ? intl.formatMessage({
++        id: 'status.remove_reaction',
++        defaultMessage: 'Remove reaction',
++      })
++    : intl.formatMessage({
++        id: 'status.add_reaction',
++        defaultMessage: 'Add reaction',
++      });
++
++  const promptSignIn = useCallback(() => {
++    if (signedIn) return false;
++    if (accountId && uri) {
++      dispatch(
++        openModal({
++          modalType: 'INTERACTION',
++          modalProps: { intent: 'react', accountId, url: uri },
++        }),
++      );
++    }
++    return true;
++  }, [signedIn, accountId, uri, dispatch]);
++
++  const submit = useCallback(
++    (name: string, remove: boolean, target?: BounceTarget) => {
++      close();
++      if (pending || promptSignIn()) return;
++      setPending(true);
++      setBounceTarget(undefined);
++      void dispatch(setStatusReaction({ statusId, name, remove }))
++        .then((result) => {
++          if (!remove && target && setStatusReaction.fulfilled.match(result))
++            setBounceTarget(target);
++        })
++        .finally(() => {
++          setPending(false);
++        });
++    },
++    [dispatch, close, pending, promptSignIn, statusId],
++  );
++
++  const handleClick = useCallback(
++    (event: React.MouseEvent<HTMLButtonElement>) => {
++      if (promptSignIn()) return;
++      if (mine) submit(mine.name, true);
++      else setAnchor(event.currentTarget);
++    },
++    [mine, submit, promptSignIn],
++  );
++
++  const handlePick = useCallback<OnEmojiPick>(
++    (emoji) => {
++      submit(
++        emojiToString(emoji).replace(/^:|:$/g, ''),
++        false,
++        anchor && !anchor.hasAttribute('data-empty-reactions')
++          ? 'action'
++          : undefined,
++      );
++    },
++    [anchor, submit],
++  );
++
++  return {
++    anchor,
++    close,
++    handleClick,
++    handlePick,
++    submit,
++    label,
++    bounceTarget,
++    finishAnimation,
++    active: !!mine,
++    signedIn,
++    disabled: pending,
++  };
++}
++
++const FilledSmileyIcon = iconWeight(SmileyIcon, 'fill');
++
++export const StatusReactionButton = ({
++  reaction,
++  count,
++  compact = false,
++}: {
++  reaction: ReturnType<typeof useStatusReaction>;
++  count: number;
++  compact?: boolean;
++}) => {
++  const { anchor, close, handleClick, handlePick, label, active, disabled } =
++    reaction;
++  const emptyTriggerOpen =
++    anchor?.hasAttribute('data-empty-reactions') ?? false;
++  if (compact) {
++    if (count > 0) return null;
++    return (
++      <IconButton
++        data-empty-reactions=''
++        className={classes.emptyReaction}
++        size='sm'
++        variant='ghost'
++        icon={PlusIcon}
++        onClick={handleClick}
++        disabled={disabled}
++        aria-expanded={emptyTriggerOpen}
++      >
++        {label}
++      </IconButton>
++    );
++  }
++  return (
++    <>
++      <ToggleButton
++        size='sm'
++        variant='ghost'
++        active={active}
++        leadingIcon={active ? FilledSmileyIcon : SmileyIcon}
++        aria-label={label}
++        tooltip={{ type: 'label', text: label }}
++        aria-expanded={active ? undefined : !!anchor && !emptyTriggerOpen}
++        disabled={disabled}
++        className={classes.actionsButtonGap}
++        data-smiley-bounce={
++          (active && reaction.bounceTarget === 'action') || undefined
++        }
++        onAnimationEnd={reaction.finishAnimation}
++        onClick={handleClick}
++      >
++        <AnimatedNumber value={count} />
++      </ToggleButton>
++      <Popover
++        isOpen={!!anchor}
++        onClose={close}
++        reference={anchor}
++        placement='top-start'
++        offset={4}
++      >
++        {({ props, placement }) => (
++          <EmojiDropdown
++            {...props}
++            className={placement}
++            onClose={close}
++            onPick={handlePick}
++          />
++        )}
++      </Popover>
++    </>
++  );
++};
+diff --git a/app/javascript/mastodon/components/status/status.stories.tsx b/app/javascript/mastodon/components/status/status.stories.tsx
+index 70ede9d..c2b83ea 100644
+--- a/app/javascript/mastodon/components/status/status.stories.tsx
++++ b/app/javascript/mastodon/components/status/status.stories.tsx
+@@ -3,9 +3,13 @@ import type { FC } from 'react';
+ import { Map as ImmutableMap } from 'immutable';
+ 
+ import type { Meta, StoryObj } from '@storybook/react-vite';
++import { http, HttpResponse } from 'msw/http';
+ import { fn } from 'storybook/test';
+ 
+-import type { StatusVisibility } from '@/mastodon/api_types/statuses';
++import type {
++  ApiStatusReactionJSON,
++  StatusVisibility,
++} from '@/mastodon/api_types/statuses';
+ import {
+   accountFactoryImmutable,
+   pollFactoryImmutable,
+@@ -392,6 +396,74 @@ type Story = StoryObj<typeof meta>;
+ 
+ export const Default: Story = {};
+ 
++function reactionStory(initialReactions: ApiStatusReactionJSON[]): Story {
++  const reactionPost = {
++    text: 'This is a status',
++    reactions: initialReactions,
++    reactions_count: initialReactions.reduce(
++      (sum, reaction) => sum + reaction.count,
++      0,
++    ),
++  };
++
++  return {
++    parameters: {
++      stateFn: () => ({
++        statuses: { '1': statusFactoryImmutable(reactionPost) },
++        accounts: { '1': accountFactoryImmutable() },
++      }),
++      msw: {
++        handlers: {
++          react: http.post<{ name: string }>(
++            '/api/v1/statuses/1/react/:name',
++            ({ params }) => {
++              const reactions = initialReactions.map((reaction) => ({
++                ...reaction,
++              }));
++              const existing = reactions.find(
++                ({ name }) => name === params.name,
++              );
++              if (existing) {
++                existing.count += 1;
++                existing.me = true;
++              } else {
++                reactions.push({ name: params.name, count: 1, me: true });
++              }
++              return HttpResponse.json(
++                statusFactoryAPI({
++                  ...reactionPost,
++                  reactions,
++                  reactions_count: reactionPost.reactions_count + 1,
++                }),
++              );
++            },
++          ),
++          unreact: http.post('/api/v1/statuses/1/unreact/:name', () =>
++            HttpResponse.json(statusFactoryAPI(reactionPost)),
++          ),
++        },
++      },
++    },
++  };
++}
++
++export const WithoutReactions = reactionStory([]);
++
++export const WithReactions = reactionStory([
++  { name: '👋', count: 3, me: false },
++  { name: '❤️', count: 2, me: false },
++]);
++
++export const ManyReactions = reactionStory(
++  '👋 ❤️ 😂 🎉 👍 🔥 🥳 👀 💜 🐱 🌈 ☕ 🚀 ✨ 🫶 🍀 🐙 🌻 🎵 🍪 🦋 🌙 💡 🎁'
++    .split(' ')
++    .map((name, index) => ({
++      name,
++      count: index + 1,
++      me: false,
++    })),
++);
++
+ export const Reply: Story = {
+   args: {
+     isReply: true,
+diff --git a/app/javascript/mastodon/components/status/styles.module.scss b/app/javascript/mastodon/components/status/styles.module.scss
+index 5f6e093..6cb72ea 100644
+--- a/app/javascript/mastodon/components/status/styles.module.scss
++++ b/app/javascript/mastodon/components/status/styles.module.scss
+@@ -152,22 +152,96 @@
+ 
+ .actions {
+   display: flex;
++}
+ 
+-  > button {
+-    font-variant-numeric: tabular-nums;
++.actions > button,
++.reactionSummary button {
++  font-variant-numeric: tabular-nums;
++}
++
++:is(.actions > button, button.emptyReaction):is(:disabled, [aria-disabled='true']) {
++  color: color-mix(in srgb, var(--color-text-brand), var(--color-bg-primary));
++}
++
++:is(.actions > button, button.emptyReaction):not(:hover, :active, [aria-pressed='true'], [aria-expanded='true']) {
++  opacity: 0.7;
++}
++
++.reactionFilter {
++  padding: var(--space-2) var(--space-4);
++  border-bottom: var(--border-thin);
++
++  .reactionSummary {
++    margin-bottom: 0;
++  }
++}
++
++.reactionSummary {
++  display: flex;
++  flex-wrap: wrap;
++  row-gap: var(--space-2);
++  margin-inline-start: calc(-1 * var(--space-2));
++  margin-bottom: var(--space-2);
++
++  &:empty,
++  &:not(:empty) + .emptyReaction {
++    display: none;
++  }
++
++  button[aria-pressed='true'] {
++    background-color: rgb(from var(--color-bg-highlight) r g b / calc(alpha + 0.04));
++    color: var(--color-text-brand);
++  }
++
++  button:is(:disabled, [aria-disabled='true']) {
++    opacity: 1;
++  }
+ 
+-    &:not(:hover, :active, [aria-pressed='true'], [aria-expanded='true']) {
+-      opacity: 0.7;
+-    }
++  button:not(:hover, :active, [aria-pressed='true']) :global(.animated-number) {
++    opacity: 0.7;
++  }
++
++  :global(.animated-number) {
++    transition: opacity 200ms;
++  }
++
++  // The emoji sits inside the button label in place of a leading icon.
++  button > span {
++    display: inline-flex;
++    align-items: center;
++    gap: var(--space-1);
++    padding-inline-start: 0;
++  }
++}
++
++.reactionEmoji {
++  display: inline-flex;
++  flex: none;
++  align-items: center;
++  justify-content: center;
++  width: var(--fs-20);
++  height: var(--fs-20);
++  font-size: var(--fs-16);
++  line-height: 1;
++
++  img {
++    width: 100%;
++    height: 100%;
++    object-fit: contain;
++    margin: 0;
++  }
++}
+ 
+-    &:disabled,
+-    &[aria-disabled='true'] {
+-      color: color-mix(
+-        in srgb,
+-        var(--color-text-brand),
+-        var(--color-bg-primary)
+-      );
+-    }
++button.emptyReaction {
++  display: flex;
++  margin-inline-start: calc((var(--fs-20) - var(--space-8)) / 2);
++  margin-bottom: var(--space-2);
++  outline: var(--border-thin);
++  outline-offset: calc(-1 * var(--bw-thin));
++
++  &:focus-visible {
++    outline: var(--outline-focus-default);
++    outline-offset: 2px;
+   }
+ }
+ 
+@@ -179,6 +253,31 @@
+   vertical-align: middle;
+ }
+ 
++@media (prefers-reduced-motion: no-preference) {
++  :global(.no-reduce-motion) .reactionEmoji[data-bounce],
++  :global(.no-reduce-motion)
++    .actionsButtonGap[data-smiley-bounce]
++    :global(.icon-leading) {
++    transform-origin: center;
++    animation: smiley-bounce 320ms ease-out;
++  }
++}
++
++@keyframes smiley-bounce {
++  0%,
++  100% {
++    transform: scale(1);
++  }
++
++  30% {
++    transform: scale(0.9);
++  }
++
++  65% {
++    transform: scale(1.1);
++  }
++}
++
+ .boostSpin :global(.icon) {
+   :global(.no-reduce-motion) & {
+     animation: boost-spin 0.4s ease-out;
+diff --git a/app/javascript/mastodon/features/notifications/components/__tests__/notification-test.tsx b/app/javascript/mastodon/features/notifications/components/__tests__/notification-test.tsx
+new file mode 100644
+index 0000000..1b3dff0
+--- /dev/null
++++ b/app/javascript/mastodon/features/notifications/components/__tests__/notification-test.tsx
+@@ -0,0 +1,51 @@
++import { createIntl, createIntlCache } from 'react-intl';
++
++import { fromJS } from 'immutable';
++
++import { render, screen } from '@/testing/rendering';
++
++import { Notification } from '../notification';
++
++vi.mock('mastodon/components/hotkeys', () => ({
++  Hotkeys: ({ children }: { children: React.ReactNode }) => (
++    <div>{children}</div>
++  ),
++}));
++
++vi.mock('mastodon/components/status', () => ({
++  Status: () => <div data-testid='status' />,
++}));
++
++vi.mock('@/mastodon/components/display_name', () => ({
++  LinkedDisplayName: () => <span>Alice</span>,
++}));
++
++describe('<Notification />', () => {
++  it('uses generic legacy reaction content even when the payload has an emoji', () => {
++    const intl = createIntl({ locale: 'en', messages: {} }, createIntlCache());
++    const notification = fromJS({
++      type: 'reaction',
++      created_at: '2026-08-21T00:00:00Z',
++      account: { id: '1', acct: 'alice' },
++      status: '10',
++      reaction: { name: '👍' },
++    });
++
++    render(
++      <Notification
++        notification={notification}
++        intl={intl}
++        onMention={vi.fn()}
++        onFavourite={vi.fn()}
++        onReblog={vi.fn()}
++        onToggleHidden={vi.fn()}
++        history={{ push: vi.fn() }}
++        match={{}}
++        location={{}}
++      />,
++    );
++
++    expect(screen.getByText(/reacted to your post/)).toBeDefined();
++    expect(screen.queryByRole('img', { name: '👍' })).toBeNull();
++  });
++});
+diff --git a/app/javascript/mastodon/features/notifications/components/column_settings.jsx b/app/javascript/mastodon/features/notifications/components/column_settings.jsx
+index 709730d..b55d0d3 100644
+--- a/app/javascript/mastodon/features/notifications/components/column_settings.jsx
++++ b/app/javascript/mastodon/features/notifications/components/column_settings.jsx
+@@ -117,6 +117,17 @@ class ColumnSettings extends PureComponent {
+           </div>
+         </section>
+ 
++        <section role='group' aria-labelledby='notifications-reaction'>
++          <h3 id='notifications-reaction'><FormattedMessage id='notifications.column_settings.reaction' defaultMessage='Reactions:' /></h3>
++
++          <div className='column-settings__row'>
++            <SettingToggle disabled={browserPermission === 'denied'} prefix='notifications_desktop' settings={settings} settingPath={['alerts', 'reaction']} onChange={onChange} label={alertStr} />
++            {showPushSettings && <SettingToggle prefix='notifications_push' settings={pushSettings} settingPath={['alerts', 'reaction']} onChange={this.onPushChange} label={pushStr} />}
++            <SettingToggle prefix='notifications' settings={settings} settingPath={['shows', 'reaction']} onChange={onChange} label={showStr} />
++            <SettingToggle prefix='notifications' settings={settings} settingPath={['sounds', 'reaction']} onChange={onChange} label={soundStr} />
++          </div>
++        </section>
++
+         <section role='group' aria-labelledby='notifications-mention'>
+           <h3 id='notifications-mention'><FormattedMessage id='notifications.column_settings.mention' defaultMessage='Mentions:' /></h3>
+ 
+diff --git a/app/javascript/mastodon/features/notifications/components/notification.jsx b/app/javascript/mastodon/features/notifications/components/notification.jsx
+index cce1d62..6fad154 100644
+--- a/app/javascript/mastodon/features/notifications/components/notification.jsx
++++ b/app/javascript/mastodon/features/notifications/components/notification.jsx
+@@ -1,3 +1,4 @@
++import { SmileyIcon } from '@phosphor-icons/react';
+ import PropTypes from 'prop-types';
+ 
+ import { FormattedMessage, defineMessages } from 'react-intl';
+@@ -32,6 +33,7 @@ import { StatusBoostIcon, StatusLikeIcon, StatusQuoteIcon } from '@/mastodon/com
+ 
+ const messages = defineMessages({
+   favourite: { id: 'notification.favourite', defaultMessage: '{name} favorited your post' },
++  reaction: { id: 'notification.reaction', defaultMessage: '{name} reacted to your post' },
+   favourite_redesign: { id: 'notification.like', defaultMessage: '{name} liked your post' },
+   follow: { id: 'notification.follow', defaultMessage: '{name} followed you' },
+   ownPoll: { id: 'notification.own_poll', defaultMessage: 'Your poll has ended' },
+@@ -55,7 +57,7 @@ const notificationForScreenReader = (intl, message, timestamp) => {
+   return output.join(', ');
+ };
+ 
+-class Notification extends ImmutablePureComponent {
++export class Notification extends ImmutablePureComponent {
+   static propTypes = {
+     notification: ImmutablePropTypes.map.isRequired,
+     hidden: PropTypes.bool,
+@@ -178,19 +180,20 @@ class Notification extends ImmutablePureComponent {
+     );
+   }
+ 
+-  renderFavourite (notification, link) {
++  renderFavouriteOrReaction (notification, link) {
+     const { intl, unread } = this.props;
+ 
+-    const likeMessage = messages.favourite_redesign;
++    const isReaction = notification.get('type') === 'reaction';
++    const message = isReaction ? messages.reaction : messages.favourite_redesign;
+ 
+     return (
+       <Hotkeys handlers={this.getHandlers()}>
+-        <div className={classNames('notification notification-favourite focusable', { unread })} tabIndex={0} aria-label={notificationForScreenReader(intl, intl.formatMessage(likeMessage, { name: notification.getIn(['account', 'acct']) }), notification.get('created_at'))}>
++        <div className={classNames('notification focusable', isReaction ? 'notification-reaction' : 'notification-favourite', { unread })} tabIndex={0} aria-label={notificationForScreenReader(intl, intl.formatMessage(message, { name: notification.getIn(['account', 'acct']) }), notification.get('created_at'))}>
+           <div className='notification__message'>
+-            <Icon id='star' icon={StatusLikeIcon} className='star-icon' />
++            <Icon id={isReaction ? 'smile' : 'star'} icon={isReaction ? SmileyIcon : StatusLikeIcon} className={isReaction ? undefined : 'star-icon'} />
+ 
+             <span title={notification.get('created_at')}>
+-              <FormattedMessage {...likeMessage} values={{ name: link }} />
++              <FormattedMessage {...message} values={{ name: link }} />
+             </span>
+           </div>
+ 
+@@ -527,7 +530,8 @@ class Notification extends ImmutablePureComponent {
+     case 'quote':
+       return this.renderQuote(notification);
+     case 'favourite':
+-      return this.renderFavourite(notification, link);
++    case 'reaction':
++      return this.renderFavouriteOrReaction(notification, link);
+     case 'reblog':
+       return this.renderReblog(notification, link);
+     case 'status':
+diff --git a/app/javascript/mastodon/features/notifications_v2/components/__tests__/notification_reaction-test.tsx b/app/javascript/mastodon/features/notifications_v2/components/__tests__/notification_reaction-test.tsx
+new file mode 100644
+index 0000000..755d97d
+--- /dev/null
++++ b/app/javascript/mastodon/features/notifications_v2/components/__tests__/notification_reaction-test.tsx
+@@ -0,0 +1,70 @@
++import { render, screen } from '@/testing/rendering';
++import type { NotificationGroupReaction } from 'mastodon/models/notification_group';
++
++import type { LabelRenderer } from '../notification_group_with_status';
++import { NotificationReaction } from '../notification_reaction';
++
++vi.mock('../notification_group_with_status', () => ({
++  NotificationGroupWithStatus: ({
++    additionalContent,
++    count,
++    labelRenderer,
++    labelSeeMoreHref,
++  }: {
++    additionalContent?: React.ReactNode;
++    count: number;
++    labelRenderer: LabelRenderer;
++    labelSeeMoreHref?: string;
++  }) => (
++    <div>
++      {labelRenderer(<span>Alice</span>, count, labelSeeMoreHref)}
++      {additionalContent && (
++        <div data-testid='extra-content'>{additionalContent}</div>
++      )}
++    </div>
++  ),
++}));
++
++const notification = (
++  reaction?: NotificationGroupReaction['reaction'],
++): NotificationGroupReaction => ({
++  type: 'reaction',
++  group_key: 'reaction-1',
++  notifications_count: reaction ? 1 : 2,
++  sampleAccountIds: ['1'],
++  latest_page_notification_at: '2026-08-21T00:00:00Z',
++  most_recent_notification_id: '2',
++  page_min_id: '1',
++  page_max_id: '2',
++  partial: false,
++  statusId: '10',
++  reaction,
++});
++
++describe('<NotificationReaction />', () => {
++  it.each([
++    { name: '👍' },
++    { name: 'party', url: '/party.gif', static_url: '/party.png' },
++  ])('shows only the notification label for $name', (reaction) => {
++    const { container } = render(
++      <NotificationReaction
++        notification={notification(reaction)}
++        unread={false}
++      />,
++    );
++
++    expect(container.textContent).toBe('Alice reacted to your post');
++    expect(screen.queryByTestId('extra-content')).toBeNull();
++  });
++
++  it('uses generic content when a multi-reaction group has no emoji', () => {
++    render(
++      <NotificationReaction notification={notification()} unread={false} />,
++    );
++
++    expect(screen.queryByRole('img')).toBeNull();
++    expect(
++      screen.getByRole('link', { name: '1 other' }).getAttribute('href'),
++    ).toBe('/statuses/10/reactions');
++  });
++});
+diff --git a/app/javascript/mastodon/features/notifications_v2/components/notification_group.tsx b/app/javascript/mastodon/features/notifications_v2/components/notification_group.tsx
+index 5d13b33..35fb12e 100644
+--- a/app/javascript/mastodon/features/notifications_v2/components/notification_group.tsx
++++ b/app/javascript/mastodon/features/notifications_v2/components/notification_group.tsx
+@@ -18,6 +18,7 @@ import { NotificationModerationWarning } from './notification_moderation_warning
+ import { NotificationPoll } from './notification_poll';
+ import { NotificationQuote } from './notification_quote';
+ import { NotificationQuotedUpdate } from './notification_quoted_update';
++import { NotificationReaction } from './notification_reaction';
+ import { NotificationReblog } from './notification_reblog';
+ import { NotificationSeveredRelationships } from './notification_severed_relationships';
+ import { NotificationStatus } from './notification_status';
+@@ -71,6 +72,14 @@ export const NotificationGroup: React.FC<{
+         />
+       );
+       break;
++    case 'reaction':
++      content = (
++        <NotificationReaction
++          unread={unread}
++          notification={notificationGroup}
++        />
++      );
++      break;
+     case 'severed_relationships':
+       content = (
+         <NotificationSeveredRelationships
+diff --git a/app/javascript/mastodon/features/notifications_v2/components/notification_reaction.tsx b/app/javascript/mastodon/features/notifications_v2/components/notification_reaction.tsx
+new file mode 100644
+index 0000000..6a71def
+--- /dev/null
++++ b/app/javascript/mastodon/features/notifications_v2/components/notification_reaction.tsx
+@@ -0,0 +1,58 @@
++import { FormattedMessage } from 'react-intl';
++
++import { Link } from 'react-router-dom';
++
++import { SmileyIcon } from '@phosphor-icons/react';
++
++import type { NotificationGroupReaction } from 'mastodon/models/notification_group';
++
++import type { LabelRenderer } from './notification_group_with_status';
++import { NotificationGroupWithStatus } from './notification_group_with_status';
++
++const labelRenderer: LabelRenderer = (displayedName, total, seeMoreHref) => {
++  if (total === 1)
++    return (
++      <FormattedMessage
++        id='notification.reaction'
++        defaultMessage='{name} reacted to your post'
++        values={{ name: displayedName }}
++      />
++    );
++
++  return (
++    <FormattedMessage
++      id='notification.reaction.name_and_others_with_link'
++      defaultMessage='{name} and <a>{count, plural, one {# other} other {# others}}</a> reacted to your post'
++      values={{
++        name: displayedName,
++        count: total - 1,
++        a: (chunks) =>
++          seeMoreHref ? <Link to={seeMoreHref}>{chunks}</Link> : chunks,
++      }}
++    />
++  );
++};
++
++export const NotificationReaction: React.FC<{
++  notification: NotificationGroupReaction;
++  unread: boolean;
++}> = ({ notification, unread }) => {
++  return (
++    <NotificationGroupWithStatus
++      type='reaction'
++      icon={SmileyIcon}
++      iconId='smile'
++      accountIds={notification.sampleAccountIds}
++      statusId={notification.statusId}
++      timestamp={notification.latest_page_notification_at}
++      count={notification.notifications_count}
++      labelRenderer={labelRenderer}
++      labelSeeMoreHref={
++        notification.statusId
++          ? `/statuses/${notification.statusId}/reactions`
++          : undefined
++      }
++      unread={unread}
++    />
++  );
++};
+diff --git a/app/javascript/mastodon/features/notifications_v2/filter_bar.tsx b/app/javascript/mastodon/features/notifications_v2/filter_bar.tsx
+index 2793356..562af96 100644
+--- a/app/javascript/mastodon/features/notifications_v2/filter_bar.tsx
++++ b/app/javascript/mastodon/features/notifications_v2/filter_bar.tsx
+@@ -3,6 +3,8 @@ import { useCallback } from 'react';
+ 
+ import { defineMessages, FormattedMessage, useIntl } from 'react-intl';
+ 
++import { SmileyIcon } from '@phosphor-icons/react';
++
+ import {
+   StatusBoostIcon,
+   StatusLikeIcon,
+@@ -26,6 +28,10 @@ const tooltips = defineMessages({
+     id: 'notifications.filter.favourites',
+     defaultMessage: 'Favorites',
+   },
++  reactions: {
++    id: 'notifications.filter.reactions',
++    defaultMessage: 'Reactions',
++  },
+   boosts: { id: 'notifications.filter.boosts', defaultMessage: 'Boosts' },
+   polls: { id: 'notifications.filter.polls', defaultMessage: 'Poll results' },
+   follows: { id: 'notifications.filter.follows', defaultMessage: 'Follows' },
+@@ -99,6 +105,13 @@ export const FilterBar: React.FC = () => {
+         >
+           <Icon id='star' icon={StatusLikeIcon} />
+         </BarButton>
++        <BarButton
++          selectedFilter={selectedFilter}
++          type='reaction'
++          title={intl.formatMessage(tooltips.reactions)}
++        >
++          <Icon id='smile' icon={SmileyIcon} />
++        </BarButton>
+         <BarButton
+           selectedFilter={selectedFilter}
+           type='reblog'
+diff --git a/app/javascript/mastodon/features/reactions/index.tsx b/app/javascript/mastodon/features/reactions/index.tsx
+new file mode 100644
+index 0000000..a1d72db
+--- /dev/null
++++ b/app/javascript/mastodon/features/reactions/index.tsx
+@@ -0,0 +1,232 @@
++import { useCallback, useEffect, useState } from 'react';
++
++import { defineMessages, FormattedMessage, useIntl } from 'react-intl';
++
++import { useHistory, useLocation, useParams } from 'react-router-dom';
++
++import type { List as ImmutableList, Map as ImmutableMap } from 'immutable';
++
++import { ArrowClockwiseIcon } from '@phosphor-icons/react';
++import { Helmet } from '@unhead/react/helmet';
++import { useDebouncedCallback } from 'use-debounce';
++
++import { fetchStatusReactions } from '@/mastodon/actions/interactions_typed';
++import api from '@/mastodon/api';
++import type {
++  ApiStatusJSON,
++  ApiStatusReactionJSON,
++  StatusReactionEntry,
++} from '@/mastodon/api_types/statuses';
++import { AnimatedNumber } from '@/mastodon/components/animated_number';
++import { ToggleButton } from '@/mastodon/components/button';
++import {
++  ColumnHeader,
++  ColumnHeaderButton,
++} from '@/mastodon/components/column_header';
++import { AnimateEmojiProvider } from '@/mastodon/components/emoji/context';
++import { ReactionEmoji } from '@/mastodon/components/reaction_emoji';
++import { sortedReactions } from '@/mastodon/components/status/reactions';
++import classes from '@/mastodon/components/status/styles.module.scss';
++import { useAppDispatch, useAppSelector } from '@/mastodon/store';
++import { Account } from 'mastodon/components/account';
++import { Column } from 'mastodon/components/column';
++import { LoadingIndicator } from 'mastodon/components/loading_indicator';
++import ScrollableList from 'mastodon/components/scrollable_list';
++
++const messages = defineMessages({
++  title: { id: 'status.reactions_title', defaultMessage: 'Post Reactions' },
++  refresh: { id: 'refresh', defaultMessage: 'Refresh' },
++});
++
++const Reactions: React.FC<{ multiColumn?: boolean }> = ({ multiColumn }) => {
++  const { statusId } = useParams<{ statusId: string }>();
++  return (
++    <ReactionList
++      key={statusId}
++      statusId={statusId}
++      multiColumn={multiColumn}
++    />
++  );
++};
++
++const ReactionList: React.FC<{ statusId: string; multiColumn?: boolean }> = ({
++  statusId,
++  multiColumn,
++}) => {
++  const dispatch = useAppDispatch();
++  const intl = useIntl();
++  const [summary, setSummary] = useState<ApiStatusReactionJSON[] | null>();
++  const history = useHistory();
++  const location = useLocation<{ reactionEmoji?: string } | null | undefined>();
++  const selected = location.state?.reactionEmoji;
++  const [revision, setRevision] = useState(0);
++
++  useEffect(() => {
++    const controller = new AbortController();
++    void api()
++      .get<ApiStatusJSON>(`/api/v1/statuses/${statusId}`, {
++        signal: controller.signal,
++      })
++      .then(({ data }) => {
++        if (!controller.signal.aborted)
++          setSummary(sortedReactions(data.reactions));
++      })
++      .catch(() => {
++        if (!controller.signal.aborted) setSummary(null);
++      });
++    return () => {
++      controller.abort();
++    };
++  }, [statusId, revision]);
++
++  const emoji =
++    summary?.find((item) => item.name === selected)?.name ?? summary?.[0]?.name;
++  const rememberEmoji = useCallback(
++    (name: string) => {
++      if (name !== selected) {
++        history.replace({
++          ...location,
++          state: { ...location.state, reactionEmoji: name },
++        });
++      }
++    },
++    [history, location, selected],
++  );
++
++  // Remember the default too: reaction counts can change while visiting a profile.
++  useEffect(() => {
++    if (emoji) rememberEmoji(emoji);
++  }, [emoji, rememberEmoji]);
++
++  const handleSelect = useCallback(
++    (event: React.MouseEvent<HTMLButtonElement>) => {
++      rememberEmoji(event.currentTarget.value);
++    },
++    [rememberEmoji],
++  );
++  const list = useAppSelector(
++    (state) =>
++      state.user_lists.getIn(['reacted_by', statusId, emoji]) as
++        | ImmutableMap<string, unknown>
++        | undefined,
++  );
++  const requested = !!list;
++  const items = list?.get('items') as
++    | ImmutableList<StatusReactionEntry>
++    | undefined;
++  const next = list?.get('next') as string | undefined;
++  const isLoading = !!list?.get('isLoading');
++  const handleRefresh = useCallback(() => {
++    setRevision((n) => n + 1);
++    if (emoji) void dispatch(fetchStatusReactions({ statusId, emoji }));
++  }, [dispatch, statusId, emoji]);
++
++  useEffect(() => {
++    if (emoji && !requested)
++      void dispatch(fetchStatusReactions({ statusId, emoji }));
++  }, [emoji, requested, dispatch, statusId]);
++
++  const handleLoadMore = useDebouncedCallback(
++    () => {
++      if (emoji && next)
++        void dispatch(fetchStatusReactions({ statusId, emoji, next }));
++    },
++    300,
++    { leading: true },
++  );
++
++  if (summary === undefined) {
++    return (
++      <Column>
++        <LoadingIndicator />
++      </Column>
++    );
++  }
++
++  const emptyMessage = emoji ? (
++    <FormattedMessage
++      id='empty_column.reaction_accounts'
++      defaultMessage='No accounts to show for this reaction.'
++    />
++  ) : (
++    <FormattedMessage
++      id='empty_column.reactions'
++      defaultMessage='No one has reacted to this post yet. When someone does, they will show up here.'
++    />
++  );
++
++  return (
++    <Column bindToDocument={!multiColumn}>
++      <ColumnHeader
++        withBackButton
++        title={intl.formatMessage(messages.title)}
++        extraButtons={
++          <ColumnHeaderButton icon={ArrowClockwiseIcon} onClick={handleRefresh}>
++            {intl.formatMessage(messages.refresh)}
++          </ColumnHeaderButton>
++        }
++      />
++
++      {summary && summary.length > 0 && (
++        <div className={classes.reactionFilter}>
++          <ul className={classes.reactionSummary}>
++            {summary.map((item) => (
++              <li key={item.name}>
++                <ToggleButton
++                  size='sm'
++                  variant='ghost'
++                  active={emoji === item.name}
++                  aria-label={`${item.name} ${intl.formatNumber(item.count)}`}
++                  value={item.name}
++                  onClick={handleSelect}
++                >
++                  <AnimateEmojiProvider
++                    as='span'
++                    className={classes.reactionEmoji}
++                  >
++                    <ReactionEmoji
++                      name={item.name}
++                      url={item.url}
++                      staticUrl={item.static_url}
++                    />
++                  </AnimateEmojiProvider>
++                  <AnimatedNumber value={item.count} />
++                </ToggleButton>
++              </li>
++            ))}
++          </ul>
++        </div>
++      )}
++
++      <ScrollableList
++        key={emoji}
++        scrollKey={`reactions-${statusId}-${emoji}`}
++        onLoadMore={handleLoadMore}
++        hasMore={!!next}
++        isLoading={isLoading || (!!emoji && !requested)}
++        emptyMessage={
++          summary && (!emoji || items) ? (
++            emptyMessage
++          ) : (
++            <FormattedMessage
++              id='status.reactions_load_error'
++              defaultMessage="Couldn't load reactions. Try refreshing the page."
++            />
++          )
++        }
++        bindToDocument={!multiColumn}
++      >
++        {items?.map(({ id, accountId }) => (
++          <Account key={id} id={accountId} reference='status' />
++        ))}
++      </ScrollableList>
++
++      <Helmet>
++        <meta name='robots' content='noindex' />
++      </Helmet>
++    </Column>
++  );
++};
++
++// eslint-disable-next-line import/no-default-export
++export default Reactions;
+diff --git a/app/javascript/mastodon/features/reactions/navigation.test.tsx b/app/javascript/mastodon/features/reactions/navigation.test.tsx
+new file mode 100644
+index 0000000..f7c0880
+--- /dev/null
++++ b/app/javascript/mastodon/features/reactions/navigation.test.tsx
+@@ -0,0 +1,80 @@
++import type { PropsWithChildren } from 'react';
++
++import { Link, Route, Router, Switch } from 'react-router-dom';
++
++import { List, Map } from 'immutable';
++
++import { createMemoryHistory } from 'history';
++
++import type * as Api from '@/mastodon/api';
++import type * as Store from '@/mastodon/store';
++import { act, fireEvent, render, screen } from '@/testing/rendering';
++
++import Reactions from '.';
++
++const { get } = vi.hoisted(() => ({ get: vi.fn() }));
++vi.mock('@/mastodon/api', async (original) => ({
++  ...(await original<typeof Api>()),
++  default: () => ({ get }),
++}));
++
++vi.mock('@/mastodon/store', async (original) => ({
++  ...(await original<typeof Store>()),
++  useAppSelector: () => Map({ items: List([{ id: '1', accountId: '42' }]) }),
++  useAppDispatch: () => vi.fn(),
++}));
++
++vi.mock('mastodon/components/account', () => ({
++  Account: () => <Link to='/@alice'>Alice</Link>,
++}));
++vi.mock('mastodon/components/column', () => ({
++  Column: ({ children }: PropsWithChildren) => <div>{children}</div>,
++}));
++vi.mock('@/mastodon/components/column_header', () => ({
++  ColumnHeader: () => null,
++  ColumnHeaderButton: () => null,
++}));
++vi.mock('mastodon/components/scrollable_list', () => ({
++  default: ({ children }: PropsWithChildren) => <div>{children}</div>,
++}));
++vi.mock('@unhead/react/helmet', () => ({ Helmet: () => null }));
++
++test('returning from a profile restores the emoji without adding filter changes to history', async () => {
++  vi.stubGlobal('matchMedia', () => ({ matches: false }));
++  const history = createMemoryHistory({
++    initialEntries: ['/home', '/statuses/10/reactions'],
++    initialIndex: 1,
++  });
++  const reactions = [
++    { name: 'cat', count: 4, url: '/cat.png' },
++    { name: 'dog@remote.test', count: 2, url: '/dog.png' },
++  ];
++  get.mockResolvedValue({ data: { reactions } });
++  render(
++    <Router history={history}>
++      <Switch>
++        <Route path='/statuses/:statusId/reactions' component={Reactions} />
++        <Route path='/@alice'>Profile</Route>
++        <Route path='/home'>Home</Route>
++      </Switch>
++    </Router>,
++  );
++
++  const filter = { name: 'dog@remote.test 2' };
++  fireEvent.click(await screen.findByRole('button', filter));
++  fireEvent.click(screen.getByRole('link', { name: 'Alice' }));
++  expect(screen.getByText('Profile')).toBeDefined();
++
++  act(() => {
++    history.goBack();
++  });
++  expect(
++    (await screen.findByRole('button', filter)).getAttribute('aria-pressed'),
++  ).toBe('true');
++  act(() => {
++    history.goBack();
++  });
++  expect(screen.getByText('Home')).toBeDefined();
++});
++
++afterEach(() => vi.unstubAllGlobals());
+diff --git a/app/javascript/mastodon/features/ui/index.jsx b/app/javascript/mastodon/features/ui/index.jsx
+index e6b455f..e760128 100644
+--- a/app/javascript/mastodon/features/ui/index.jsx
++++ b/app/javascript/mastodon/features/ui/index.jsx
+@@ -51,6 +51,7 @@ import {
+   Following,
+   Reblogs,
+   Favourites,
++  Reactions,
+   DirectTimeline,
+   HashtagTimeline,
+   Notifications,
+@@ -255,6 +256,7 @@ class SwitchingColumnsArea extends PureComponent {
+             <WrappedRoute path='/@:acct/:statusId' exact component={Status} content={children} />
+             <WrappedRoute path='/@:acct/:statusId/reblogs' component={Reblogs} content={children} />
+             <WrappedRoute path='/@:acct/:statusId/favourites' component={Favourites} content={children} />
++            <WrappedRoute path='/@:acct/:statusId/reactions' component={Reactions} content={children} />
+             <WrappedRoute path='/@:acct/:statusId/quotes' component={Quotes} content={children} />
+ 
+             {/* Legacy routes, cannot be easily factored with other routes because they share a param name */}
+@@ -263,6 +265,7 @@ class SwitchingColumnsArea extends PureComponent {
+             <WrappedRoute path='/statuses/:statusId' exact component={Status} content={children} />
+             <WrappedRoute path='/statuses/:statusId/reblogs' component={Reblogs} content={children} />
+             <WrappedRoute path='/statuses/:statusId/favourites' component={Favourites} content={children} />
++            <WrappedRoute path='/statuses/:statusId/reactions' component={Reactions} content={children} />
+ 
+             <WrappedRoute path='/follow_requests' component={FollowRequests} content={children} />
+             <WrappedRoute path='/blocks' component={Blocks} content={children} />
+diff --git a/app/javascript/mastodon/features/ui/util/async-components.ts b/app/javascript/mastodon/features/ui/util/async-components.ts
+index 9133292..e899994 100644
+--- a/app/javascript/mastodon/features/ui/util/async-components.ts
++++ b/app/javascript/mastodon/features/ui/util/async-components.ts
+@@ -104,6 +104,10 @@ export function Reblogs() {
+   return import('../../reblogs');
+ }
+ 
++export function Reactions() {
++  return import('../../reactions');
++}
++
+ export function Favourites() {
+   return import('../../favourites');
+ }
+diff --git a/app/javascript/mastodon/locales/custom/status-reactions/en.json b/app/javascript/mastodon/locales/custom/status-reactions/en.json
+new file mode 100644
+index 0000000..00f1384
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/status-reactions/en.json
+@@ -0,0 +1,14 @@
++{
++  "empty_column.reaction_accounts": "No accounts to show for this reaction.",
++  "empty_column.reactions": "No one has reacted to this post yet. When someone does, they will show up here.",
++  "notification.reaction": "{name} reacted to your post",
++  "notification.reaction.name_and_others_with_link": "{name} and <a>{count, plural, one {# other} other {# others}}</a> reacted to your post",
++  "notifications.column_settings.reaction": "Reactions:",
++  "notifications.filter.reactions": "Reactions",
++  "status.add_reaction": "Add reaction",
++  "status.reactions_count": "{count, plural, one {{counter} reaction} other {{counter} reactions}}",
++  "status.reactions_load_error": "Couldn't load reactions. Try refreshing the page.",
++  "status.reactions_title": "Post Reactions",
++  "status.remove_reaction": "Remove reaction",
++  "status.your_reaction": "Your reaction"
++}
+diff --git a/app/javascript/mastodon/models/notification_group.ts b/app/javascript/mastodon/models/notification_group.ts
+index de2d879..0afbe6d 100644
+--- a/app/javascript/mastodon/models/notification_group.ts
++++ b/app/javascript/mastodon/models/notification_group.ts
+@@ -5,6 +5,7 @@ import type {
+   BaseNotificationGroupJSON,
+   ApiNotificationGroupJSON,
+   ApiNotificationJSON,
++  NotificationReactionEmoji,
+   NotificationType,
+   NotificationWithStatusType,
+ } from 'mastodon/api_types/notifications';
+@@ -25,7 +26,7 @@ interface BaseNotificationGroup extends Omit<
+ }
+ 
+ interface BaseNotificationWithStatus<
+-  Type extends NotificationWithStatusType,
++  Type extends NotificationWithStatusType | 'reaction',
+ > extends BaseNotificationGroup {
+   type: Type;
+   statusId: string | undefined;
+@@ -39,6 +40,9 @@ interface BaseNotification<
+ 
+ export type NotificationGroupFavourite =
+   BaseNotificationWithStatus<'favourite'>;
++export interface NotificationGroupReaction extends BaseNotificationWithStatus<'reaction'> {
++  reaction?: NotificationReactionEmoji | null;
++}
+ export type NotificationGroupReblog = BaseNotificationWithStatus<'reblog'>;
+ export type NotificationGroupStatus = BaseNotificationWithStatus<'status'>;
+ export type NotificationGroupMention = BaseNotificationWithStatus<'mention'>;
+@@ -100,6 +104,7 @@ export interface NotificationGroupCollectionUpdate extends BaseNotification<'col
+ 
+ export type NotificationGroup =
+   | NotificationGroupFavourite
++  | NotificationGroupReaction
+   | NotificationGroupReblog
+   | NotificationGroupStatus
+   | NotificationGroupMention
+@@ -169,6 +174,15 @@ export function createNotificationGroupFromJSON(
+         ...groupWithoutStatus,
+       };
+     }
++    case 'reaction': {
++      const { status_id: statusId, ...groupWithoutStatus } = group;
++      return {
++        statusId: statusId ?? undefined,
++        sampleAccountIds,
++        partial: false,
++        ...groupWithoutStatus,
++      };
++    }
+     case 'admin.report': {
+       const { report, ...groupWithoutTargetAccount } = group;
+       return {
+@@ -240,6 +254,13 @@ export function createNotificationGroupFromNotificationJSON(
+         type: notification.type,
+         statusId: notification.status?.id,
+       };
++    case 'reaction':
++      return {
++        ...group,
++        type: notification.type,
++        statusId: notification.status?.id,
++        reaction: notification.reaction,
++      };
+     case 'admin.report':
+       return {
+         ...group,
+diff --git a/app/javascript/mastodon/models/status.ts b/app/javascript/mastodon/models/status.ts
+index eec92d9..05e2746 100644
+--- a/app/javascript/mastodon/models/status.ts
++++ b/app/javascript/mastodon/models/status.ts
+@@ -23,6 +23,7 @@ import type {
+   ApiPreviewCardAuthorJSON,
+   ApiPreviewCardJSON,
+   ApiStatusHistoryJSON,
++  ApiStatusReactionJSON,
+   ApiStatusTranslationJSON,
+   ApiTagJSON,
+   StatusVisibility,
+@@ -80,6 +81,8 @@ export interface StatusShape {
+   bookmarked: boolean;
+   favourited: boolean;
+   favourites_count: number;
++  reactions?: ApiStatusReactionJSON[];
++  reactions_count?: number;
+   quote_approval: ApiQuotePolicyJSON | null;
+   quotes_count: number;
+   reblogged: boolean;
+diff --git a/app/javascript/mastodon/reducers/__tests__/reacted_by-test.ts b/app/javascript/mastodon/reducers/__tests__/reacted_by-test.ts
+new file mode 100644
+index 0000000..5c2ff2a
+--- /dev/null
++++ b/app/javascript/mastodon/reducers/__tests__/reacted_by-test.ts
+@@ -0,0 +1,52 @@
++import { List } from 'immutable';
++
++import { fetchStatusReactions } from '../../actions/interactions_typed';
++import userLists from '../user_lists';
++
++describe('reacted_by', () => {
++  it('appends distinct reactions across pages and replaces them on refresh', () => {
++    const statusId = '10';
++    const emoji = '👍';
++    const first = { id: '20', accountId: '3' };
++    const second = { id: '19', accountId: '4' };
++    const next = '/api/v1/statuses/10/reactions?max_id=20';
++    const loaded = userLists(
++      undefined,
++      fetchStatusReactions.fulfilled({ items: [first], next }, 'a', {
++        statusId,
++        emoji,
++      }),
++    );
++    const expanded = userLists(
++      loaded,
++      fetchStatusReactions.fulfilled(
++        { items: [first, second], next: undefined },
++        'b',
++        { statusId, emoji, next },
++      ),
++    );
++    expect(expanded.getIn(['reacted_by', statusId, emoji, 'items'])).toEqual(
++      List([first, second]),
++    );
++    const other = userLists(
++      expanded,
++      fetchStatusReactions.fulfilled({ items: [], next: undefined }, 'other', {
++        statusId,
++        emoji: 'cat@remote.test',
++      }),
++    );
++    expect(other.getIn(['reacted_by', statusId, emoji, 'items'])).toEqual(
++      List([first, second]),
++    );
++    const refreshed = userLists(
++      expanded,
++      fetchStatusReactions.fulfilled({ items: [], next: undefined }, 'c', {
++        statusId,
++        emoji,
++      }),
++    );
++    expect(refreshed.getIn(['reacted_by', statusId, emoji, 'items'])).toEqual(
++      List(),
++    );
++  });
++});
+diff --git a/app/javascript/mastodon/reducers/push_notifications.js b/app/javascript/mastodon/reducers/push_notifications.js
+index 35c2955..f0da77e 100644
+--- a/app/javascript/mastodon/reducers/push_notifications.js
++++ b/app/javascript/mastodon/reducers/push_notifications.js
+@@ -9,6 +9,7 @@ const initialState = ImmutableMap({
+     follow: false,
+     follow_request: false,
+     favourite: false,
++    reaction: false,
+     reblog: false,
+     mention: false,
+     poll: false,
+diff --git a/app/javascript/mastodon/reducers/settings.js b/app/javascript/mastodon/reducers/settings.js
+index 136d57f..9c42cd8 100644
+--- a/app/javascript/mastodon/reducers/settings.js
++++ b/app/javascript/mastodon/reducers/settings.js
+@@ -35,6 +35,7 @@ const initialState = ImmutableMap({
+       follow: false,
+       follow_request: false,
+       favourite: false,
++      reaction: false,
+       reblog: false,
+       quote: false,
+       mention: false,
+@@ -60,6 +61,7 @@ const initialState = ImmutableMap({
+       follow: true,
+       follow_request: false,
+       favourite: true,
++      reaction: true,
+       reblog: true,
+       quote: true,
+       mention: true,
+@@ -75,6 +77,7 @@ const initialState = ImmutableMap({
+       follow: true,
+       follow_request: false,
+       favourite: true,
++      reaction: true,
+       reblog: true,
+       quote: true,
+       mention: true,
+diff --git a/app/javascript/mastodon/reducers/user_lists.js b/app/javascript/mastodon/reducers/user_lists.js
+index 25afce5..f1f6d62 100644
+--- a/app/javascript/mastodon/reducers/user_lists.js
++++ b/app/javascript/mastodon/reducers/user_lists.js
+@@ -40,6 +40,7 @@ import {
+   BLOCKS_EXPAND_FAIL,
+ } from '../actions/blocks';
+ import {
++  fetchStatusReactions,
+   REBLOGS_FETCH_REQUEST,
+   REBLOGS_FETCH_SUCCESS,
+   REBLOGS_FETCH_FAIL,
+@@ -146,6 +147,17 @@ export default function userLists(state = initialState, action) {
+   case REBLOGS_FETCH_FAIL:
+   case REBLOGS_EXPAND_FAIL:
+     return state.setIn(['reblogged_by', action.id, 'isLoading'], false);
++  case fetchStatusReactions.pending.type:
++    return state.setIn(['reacted_by', action.meta.arg.statusId, action.meta.arg.emoji, 'isLoading'], true);
++  case fetchStatusReactions.rejected.type:
++    return state.setIn(['reacted_by', action.meta.arg.statusId, action.meta.arg.emoji, 'isLoading'], false);
++  case fetchStatusReactions.fulfilled.type: {
++    const path = ['reacted_by', action.meta.arg.statusId, action.meta.arg.emoji];
++    const existing = action.meta.arg.next ? state.getIn([...path, 'items'], ImmutableList()) : ImmutableList();
++    const ids = new Set(existing.map(item => item.id));
++    const added = action.payload.items.filter(item => !ids.has(item.id));
++    return state.setIn(path, ImmutableMap({items: existing.concat(added), next: action.payload.next, isLoading: false}));
++  }
+   case FAVOURITES_FETCH_SUCCESS:
+     return normalizeList(state, ['favourited_by', action.id], action.accounts, action.next);
+   case FAVOURITES_EXPAND_SUCCESS:
+diff --git a/config/vite/plugin-sw-locales.mts b/config/vite/plugin-sw-locales.mts
+index e8fe3fa..f3fe598 100644
+--- a/config/vite/plugin-sw-locales.mts
++++ b/config/vite/plugin-sw-locales.mts
+@@ -28,6 +28,7 @@ const KEEP_KEYS = [
+   'notification.follow',
+   'notification.follow_request',
+   'notification.mention',
++  'notification.reaction',
+   'notification.reblog',
+   'notification.poll',
+   'notification.status',

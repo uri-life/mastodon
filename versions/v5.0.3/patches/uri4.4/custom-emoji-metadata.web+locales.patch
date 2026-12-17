@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mina Her <minacle@live.com>
+Date: Thu, 17 Dec 2026 02:12:20 +0900
+Subject: [PATCH] Translate custom emoji details and picker controls into
+ Korean
+
+Co-authored-by: Codex <noreply@openai.com>
+
+diff --git a/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/ko.json b/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/ko.json
+new file mode 100644
+index 0000000..ef7753d
+--- /dev/null
++++ b/app/javascript/mastodon/locales/custom/custom-emoji-metadata.web/ko.json
+@@ -0,0 +1,20 @@
++{
++  "custom_emoji.allow": "허용",
++  "custom_emoji.alt": "대체 텍스트",
++  "custom_emoji.conditional": "조건부 허용",
++  "custom_emoji.copy": "단축 코드 복사",
++  "custom_emoji.copyright": "저작권 표시",
++  "custom_emoji.creators": "저작자",
++  "custom_emoji.credit": "저작자 표시 문구",
++  "custom_emoji.deny": "금지",
++  "custom_emoji.inspect": "사용자 지정 에모지를 선택할 때 상세 정보 표시",
++  "custom_emoji.keywords": "검색어",
++  "custom_emoji.license": "이용허락",
++  "custom_emoji.links": "관련 링크",
++  "custom_emoji.name": "표시 이름",
++  "custom_emoji.permission": "다른 서버로 복제",
++  "custom_emoji.source": "출처",
++  "custom_emoji.terms": "이용 안내",
++  "custom_emoji.title": "에모지 상세 정보",
++  "custom_emoji.unspecified": "미지정"
++}
